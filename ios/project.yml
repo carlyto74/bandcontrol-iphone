@@ -18,8 +18,6 @@ targets:
     sources:
       - path: ../BandControl_iPhone_Prototype/BandControl-iPhone
       - path: Assets.xcassets
-    info:
-      path: Info.plist
     dependencies:
       - package: BandControlKit
         product: BandControlKit

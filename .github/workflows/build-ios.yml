@@ -69,10 +69,25 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package BandControl.ipa for SideStore
+      - name: Verify compiled Info.plist & Package BandControl.ipa for SideStore
         run: |
+          APP_DIR="build/DerivedData/Build/Products/Release-iphoneos/BandControl.app"
+          python3 - "$APP_DIR/Info.plist" "${{ steps.ver.outputs.version }}" <<'PY'
+          import plistlib, sys
+          plist_path, expected_ver = sys.argv[1], sys.argv[2]
+          with open(plist_path, "rb") as f:
+              info = plistlib.load(f)
+          actual_ver = str(info.get("CFBundleShortVersionString", ""))
+          print("Compiled Info.plist CFBundleShortVersionString =", actual_ver)
+          print("Compiled Info.plist CFBundleVersion =", info.get("CFBundleVersion"))
+          assert actual_ver == expected_ver, f"Version mismatch: {actual_ver} != {expected_ver}"
+          assert info.get("NSBluetoothAlwaysUsageDescription"), "Missing NSBluetoothAlwaysUsageDescription!"
+          assert info.get("NSCameraUsageDescription"), "Missing NSCameraUsageDescription!"
+          assert "bluetooth-central" in info.get("UIBackgroundModes", []), "Missing bluetooth-central background mode!"
+          print("All required iOS Info.plist keys verified!")
+          PY
           mkdir -p dist/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/BandControl.app dist/Payload/
+          cp -R "$APP_DIR" dist/Payload/
           # Remove any stale code signature so SideStore signs cleanly with the user's Apple ID
           rm -rf dist/Payload/BandControl.app/_CodeSignature
           (cd dist && zip -qry BandControl.ipa Payload)
@@ -82,16 +97,19 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
-          VERSION: ${{ steps.ver.outputs.version }}
           TAG: ${{ steps.ver.outputs.tag }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
           python3 - <<'PY'
-          import json, os, datetime
+          import json, os, datetime, plistlib
+
+          with open("dist/Payload/BandControl.app/Info.plist", "rb") as f:
+              info = plistlib.load(f)
 
           repo = os.environ["REPO"]
           owner = os.environ["OWNER"]
-          version = os.environ["VERSION"]
+          version = str(info["CFBundleShortVersionString"])
+          build_version = str(info.get("CFBundleVersion", "1"))
           tag = os.environ["TAG"]
           branch = os.environ["DEFAULT_BRANCH"]
           ipa_size = os.path.getsize("dist/BandControl.ipa")
@@ -122,6 +140,7 @@ jobs:
                       "versions": [
                           {
                               "version": version,
+                              "buildVersion": build_version,
                               "date": today,
                               "localizedDescription": f"Build {tag} — Bluetooth LE, scanner QR code, setlist et mix IEM.",
                               "downloadURL": download_url,
@@ -143,7 +162,7 @@ jobs:
 
           with open("dist/source.json", "w", encoding="utf-8") as f:
               json.dump(source, f, indent=2, ensure_ascii=False)
-          print("Generated dist/source.json for", download_url)
+          print("Generated dist/source.json for", version, build_version, download_url)
           PY
 
       - name: Upload BandControl.ipa artifact
