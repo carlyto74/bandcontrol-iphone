@@ -1,0 +1,385 @@
+import Foundation
+
+/// A region with its user-defined order and disabled flag.
+public struct OrderedRegion: Equatable, Sendable, Identifiable {
+    public var id: UInt32 { region.id }
+    public var region: Region
+    public var disabled: Bool
+
+    public init(region: Region, disabled: Bool) {
+        self.region = region
+        self.disabled = disabled
+    }
+}
+
+/// Where previous/next buttons go: a marker inside a region, or the region start when `marker` is `nil`.
+public struct NavTarget: Equatable, Sendable {
+    public var region: Region
+    public var marker: Marker?
+    public var posMs: UInt32
+
+    public init(region: Region, marker: Marker?, posMs: UInt32) {
+        self.region = region
+        self.marker = marker
+        self.posMs = posMs
+    }
+}
+
+/// Resolved receive of an output track (IEM mix) with its source track metadata.
+public struct ReceiveRow: Equatable, Sendable, Identifiable {
+    public var id: UInt32 { index }
+    public var index: UInt32
+    public var source: Track
+    public var volume: Float
+    public var mute: Bool
+
+    public init(index: UInt32, source: Track, volume: Float, mute: Bool) {
+        self.index = index
+        self.source = source
+        self.volume = volume
+        self.mute = mute
+    }
+}
+
+/// How songs are listed and stepped through.
+public enum RegionView: String, CaseIterable, Equatable, Sendable {
+    /// As they are in the project, by timeline start position; every region.
+    case timeline = "Timeline"
+    /// The band's order, without the songs switched off.
+    case setlist = "Setlist"
+}
+
+/// Tracks classified by role from the project's top-level folder layout.
+public struct TrackGroups: Equatable, Sendable {
+    public var inputs: [Track]
+    public var iemOutputs: [Track]
+    public var fohOutputs: [Track]
+
+    public init(inputs: [Track] = [], iemOutputs: [Track] = [], fohOutputs: [Track] = []) {
+        self.inputs = inputs
+        self.iemOutputs = iemOutputs
+        self.fohOutputs = fohOutputs
+    }
+}
+
+/// Everything a phone knows about the REAPER project, built from server messages.
+/// Mirrors `BandState.kt`, `Selectors.kt`, `Groups.kt`, `Mixes.kt`, and `Snapshot.kt`.
+public struct BandState: Equatable, Sendable {
+    /// Stop extrapolating when updates stop arriving (they come every second while playing).
+    public static let maxExtrapolationMs: Int64 = 3_000
+    /// Grace window for the "Previous" button while playing.
+    public static let previousGraceMs: Int64 = 2_000
+
+    public var tracks: [Track]
+    public var regions: [Region]
+    public var markers: [Marker]
+    public var regionOrder: [RegionOrder]
+    public var transport: TransportStatus
+    /// Monotonic timestamp (ms) when `transport` was received, used to extrapolate the playhead.
+    public var transportAtMs: Int64
+    public var loaded: Bool
+
+    public init(
+        tracks: [Track] = [],
+        regions: [Region] = [],
+        markers: [Marker] = [],
+        regionOrder: [RegionOrder] = [],
+        transport: TransportStatus = TransportStatus(state: .stopped, posMs: 0),
+        transportAtMs: Int64 = 0,
+        loaded: Bool = false
+    ) {
+        self.tracks = tracks
+        self.regions = regions
+        self.markers = markers
+        self.regionOrder = regionOrder
+        self.transport = transport
+        self.transportAtMs = transportAtMs
+        self.loaded = loaded
+    }
+
+    public var isPlaying: Bool {
+        transport.state == .playing
+    }
+
+    /// Extrapolated playhead position (ms) between 1 Hz server updates.
+    public func positionMs(nowMs: Int64) -> Int64 {
+        let base = Int64(transport.posMs)
+        guard isPlaying else { return base }
+        let elapsed = min(max(nowMs - transportAtMs, 0), Self.maxExtrapolationMs)
+        return base + elapsed
+    }
+
+    public func track(id: UInt32) -> Track? {
+        tracks.first { $0.id == id }
+    }
+
+    /// Applies an incoming `ServerMessage` and returns the updated state.
+    public func applying(_ message: ServerMessage, nowMs: Int64) -> BandState {
+        switch message {
+        case let .state(s):
+            var next = self
+            next.tracks = s.tracks
+            next.regions = s.regions
+            next.markers = s.markers
+            next.regionOrder = s.regionOrder
+            next.loaded = true
+            return next
+
+        case let .transport(t):
+            var next = self
+            next.transport = t
+            next.transportAtMs = nowMs
+            return next
+
+        case let .gains(g):
+            return applyingGains(g)
+
+        default:
+            return self
+        }
+    }
+
+    private func applyingGains(_ g: GainDelta) -> BandState {
+        if g.tracks.isEmpty && g.receives.isEmpty { return self }
+        var trackVolumes: [UInt32: Float] = [:]
+        for tg in g.tracks { trackVolumes[tg.track] = tg.volume }
+        let rcvByTrack = Dictionary(grouping: g.receives, by: \.track)
+
+        var next = self
+        next.tracks = tracks.map { t in
+            let vol = trackVolumes[t.id]
+            let rcvChanges = rcvByTrack[t.id]
+            if vol == nil && rcvChanges == nil { return t }
+            var copy = t
+            if let vol { copy.volume = vol }
+            if let rcvChanges {
+                copy.receives = t.receives.enumerated().map { idx, r in
+                    if let last = rcvChanges.last(where: { $0.index == UInt32(idx) }) {
+                        return Receive(src: r.src, volume: last.volume, mute: last.mute)
+                    }
+                    return r
+                }
+            }
+            return copy
+        }
+        return next
+    }
+
+    // MARK: - Selectors (Regions, Setlist, Markers, Navigation)
+
+    /// Regions in the user-defined order; regions missing from `regionOrder` are appended by id.
+    public func sortedRegions() -> [OrderedRegion] {
+        var orderMap: [UInt32: (pos: Int, disabled: Bool)] = [:]
+        for (i, o) in regionOrder.enumerated() {
+            orderMap[o.id] = (i, o.disabled)
+        }
+        let unorderedBase = 10_000
+        return regions
+            .sorted { a, b in
+                let ka = orderMap[a.id]?.pos ?? (unorderedBase + Int(a.id))
+                let kb = orderMap[b.id]?.pos ?? (unorderedBase + Int(b.id))
+                return ka < kb
+            }
+            .map { r in
+                OrderedRegion(region: r, disabled: orderMap[r.id]?.disabled ?? false)
+            }
+    }
+
+    public func enabledRegions() -> [Region] {
+        sortedRegions().filter { !$0.disabled }.map(\.region)
+    }
+
+    public func regions(in view: RegionView) -> [Region] {
+        switch view {
+        case .timeline:
+            return regions.sorted { ($0.startMs, $0.id) < ($1.startMs, $1.id) }
+        case .setlist:
+            return enabledRegions()
+        }
+    }
+
+    public func hasSetlist() -> Bool {
+        let sorted = sortedRegions()
+        if sorted.contains(where: \.disabled) { return true }
+        return sorted.map(\.region.id) != regions.map(\.id).sorted()
+    }
+
+    public func defaultRegionView() -> RegionView {
+        hasSetlist() ? .setlist : .timeline
+    }
+
+    /// Markers inside `[region.startMs, region.endMs)`.
+    public func markers(in region: Region) -> [Marker] {
+        markers.filter { $0.posMs >= region.startMs && $0.posMs < region.endMs }
+    }
+
+    /// The region containing `posMs` (with whole-second tolerance like the Android & web clients).
+    public func currentRegion(posMs: Int64) -> Region? {
+        let t = max(posMs, 0)
+        let candidates = regions.filter { r in
+            let floorStart = Int64(r.startMs / 1000) * 1000
+            let ceilEnd = (Int64(r.endMs) + 999) / 1000 * 1000
+            return t >= floorStart && t <= ceilEnd
+        }
+        let started = candidates.filter { Int64($0.startMs) <= t }
+        return started.max(by: { $0.startMs < $1.startMs }) ?? candidates.first
+    }
+
+    /// The last marker of the current region at or before `posMs`.
+    public func currentMarker(posMs: Int64) -> Marker? {
+        guard let region = currentRegion(posMs: posMs) else { return nil }
+        return markers(in: region).last { posMs - Int64($0.posMs) > -1 }
+    }
+
+    private func navigationTargets(in region: Region) -> [NavTarget] {
+        let mks = markers(in: region).map { NavTarget(region: region, marker: $0, posMs: $0.posMs) }
+        let startsWithMarker: Bool
+        if let first = mks.first {
+            startsWithMarker = abs(Int64(first.posMs) - Int64(region.startMs)) < 10
+        } else {
+            startsWithMarker = false
+        }
+        if startsWithMarker {
+            return mks
+        }
+        return [NavTarget(region: region, marker: nil, posMs: region.startMs)] + mks
+    }
+
+    public func previousTarget(posMs: Int64, graceMs: Int64 = 100, view: RegionView = .setlist) -> NavTarget? {
+        guard let current = currentRegion(posMs: posMs) else { return nil }
+        if let target = navigationTargets(in: current).last(where: { posMs - Int64($0.posMs) > graceMs }) {
+            return target
+        }
+        let list = regions(in: view)
+        guard let idx = list.firstIndex(where: { $0.id == current.id }), idx > 0 else { return nil }
+        return navigationTargets(in: list[idx - 1]).last
+    }
+
+    public func nextTarget(posMs: Int64, view: RegionView = .setlist) -> NavTarget? {
+        guard let current = currentRegion(posMs: posMs) else { return nil }
+        if let target = navigationTargets(in: current).first(where: { Int64($0.posMs) - posMs > 10 }) {
+            return target
+        }
+        let list = regions(in: view)
+        guard let idx = list.firstIndex(where: { $0.id == current.id }), idx + 1 < list.count else { return nil }
+        return navigationTargets(in: list[idx + 1]).first
+    }
+
+    // MARK: - Tracks, Mixes, Groups
+
+    public func outputs() -> [Track] {
+        tracks.filter(\.output)
+    }
+
+    public func receives(of output: Track) -> [ReceiveRow] {
+        output.receives.enumerated().compactMap { idx, r in
+            guard let srcTrack = track(id: r.src) else { return nil }
+            return ReceiveRow(index: UInt32(idx), source: srcTrack, volume: r.volume, mute: r.mute)
+        }
+    }
+
+    public func groups() -> TrackGroups {
+        let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+
+        func ancestors(of track: Track) -> [Track] {
+            var chain: [Track] = []
+            var currentParent = track.parent.flatMap { byID[$0] }
+            while let p = currentParent, !chain.contains(where: { $0.id == p.id }) {
+                chain.append(p)
+                currentParent = p.parent.flatMap { byID[$0] }
+            }
+            return chain
+        }
+
+        let folderIDs = Set(tracks.compactMap(\.parent))
+        let topFolders = tracks.filter { folderIDs.contains($0.id) && $0.parent == nil }
+
+        func matches(_ name: String, pattern: String) -> Bool {
+            name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+
+        let inputFolderIDs = Set(topFolders.filter { matches($0.name, pattern: #"\binputs?\b"#) }.map(\.id))
+        let fohFolderIDs = Set(topFolders.filter { matches($0.name, pattern: #"\b(FOH|PA)\b"#) }.map(\.id))
+
+        let inputs = tracks.filter { $0.parent.map(inputFolderIDs.contains) ?? false }
+        let fohOutputs = tracks.filter { $0.parent.map(fohFolderIDs.contains) ?? false }
+
+        let nonFohOutputs = tracks.filter { t in
+            t.output && !ancestors(of: t).contains(where: { fohFolderIDs.contains($0.id) })
+        }
+        let monitored = nonFohOutputs.filter { t in
+            ancestors(of: t).contains { matches($0.name, pattern: #"\bIEM\b|monitor"#) }
+        }
+        return TrackGroups(
+            inputs: inputs,
+            iemOutputs: monitored.isEmpty ? nonFohOutputs : monitored,
+            fohOutputs: fohOutputs
+        )
+    }
+
+    // MARK: - Snapshot persistence (offline preview while connecting)
+
+    private static let snapshotVersion = "1"
+
+    public func toSnapshotString() -> String {
+        let stateMsg = BandStateSnapshot(tracks: tracks, regions: regions, markers: markers, regionOrder: regionOrder)
+        let transMsg = TransportStatus(state: .stopped, posMs: transport.posMs, repeatOn: transport.repeatOn, recording: false)
+        return [
+            Self.snapshotVersion,
+            stateMsg.encoded().base64EncodedString(),
+            transMsg.encoded().base64EncodedString(),
+        ].joined(separator: ":")
+    }
+
+    public static func fromSnapshotString(_ text: String?) -> BandState? {
+        guard let parts = text?.split(separator: ":", omittingEmptySubsequences: false),
+              parts.count == 3,
+              parts[0] == Substring(snapshotVersion),
+              let stateData = Data(base64Encoded: String(parts[1])),
+              let transData = Data(base64Encoded: String(parts[2])),
+              let s = try? BandStateSnapshot(protobuf: stateData),
+              let t = try? TransportStatus(protobuf: transData) else {
+            return nil
+        }
+        return BandState(
+            tracks: s.tracks,
+            regions: s.regions,
+            markers: s.markers,
+            regionOrder: s.regionOrder,
+            transport: TransportStatus(state: .stopped, posMs: t.posMs, repeatOn: t.repeatOn, recording: false),
+            loaded: true
+        )
+    }
+}
+
+/// Highest level (dBFS) seen per track since its last reset, with 0 dBFS clip indicator.
+public struct PeakHolds: Equatable, Sendable {
+    public static let clipDB: Float = 0.0
+    public private(set) var maxByTrack: [UInt32: Float]
+
+    public init(maxByTrack: [UInt32: Float] = [:]) {
+        self.maxByTrack = maxByTrack
+    }
+
+    public func adding(_ levels: [UInt32: Float?]) -> PeakHolds {
+        var next = maxByTrack
+        var changed = false
+        for (track, level) in levels {
+            if let level, level > (next[track] ?? -.infinity) {
+                next[track] = level
+                changed = true
+            }
+        }
+        return changed ? PeakHolds(maxByTrack: next) : self
+    }
+
+    public func resetting(track: UInt32) -> PeakHolds {
+        var next = maxByTrack
+        next.removeValue(forKey: track)
+        return PeakHolds(maxByTrack: next)
+    }
+
+    public func clipped(track: UInt32) -> Bool {
+        (maxByTrack[track] ?? -.infinity) >= Self.clipDB
+    }
+}

@@ -1,0 +1,168 @@
+name: Build BandControl iOS (SideStore IPA)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Numéro de version (ex: 0.1.0)'
+        required: false
+        default: '0.1.0'
+      publish_release:
+        description: 'Publier une GitHub Release (+ source.json pour SideStore)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build & Package BandControl.ipa
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run BandControlKit unit tests (official vectors + state)
+        working-directory: BandControlKit
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.version || '0.1.0' }}"
+            TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Build unsigned iOS Release app
+        run: |
+          xcodebuild \
+            -project ios/BandControl.xcodeproj \
+            -scheme BandControl \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package BandControl.ipa for SideStore
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/BandControl.app dist/Payload/
+          # Remove any stale code signature so SideStore signs cleanly with the user's Apple ID
+          rm -rf dist/Payload/BandControl.app/_CodeSignature
+          (cd dist && zip -qry BandControl.ipa Payload)
+          ls -lh dist/BandControl.ipa
+
+      - name: Generate SideStore / AltStore source.json
+        env:
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+
+          repo = os.environ["REPO"]
+          owner = os.environ["OWNER"]
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          branch = os.environ["DEFAULT_BRANCH"]
+          ipa_size = os.path.getsize("dist/BandControl.ipa")
+          today = datetime.date.today().isoformat()
+
+          icon_url = f"https://raw.githubusercontent.com/{repo}/{branch}/ios/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/BandControl.ipa"
+          source_url = f"https://github.com/{repo}/releases/latest/download/source.json"
+
+          source = {
+              "name": "BandControl iPhone",
+              "subtitle": "Pilotage REAPER & mix IEM en Bluetooth LE",
+              "description": "Source SideStore / AltStore pour installer et mettre à jour BandControl iPhone pour les membres du groupe.",
+              "identifier": f"com.bandcontrol.{owner.lower()}.source",
+              "sourceURL": source_url,
+              "iconURL": icon_url,
+              "tintColor": "#00C8F0",
+              "apps": [
+                  {
+                      "name": "BandControl",
+                      "bundleIdentifier": "com.bandcontrol.iphone",
+                      "developerName": owner,
+                      "subtitle": "Setlist & retour IEM REAPER",
+                      "localizedDescription": "Pilote REAPER en Bluetooth LE depuis ton iPhone : lecture/setlist, sélection du morceau et mix personnel intra-auriculaire (IEM). Compatible avec l'extension reaper-bandcontrol.",
+                      "iconURL": icon_url,
+                      "tintColor": "#00C8F0",
+                      "category": "utilities",
+                      "versions": [
+                          {
+                              "version": version,
+                              "date": today,
+                              "localizedDescription": f"Build {tag} — Bluetooth LE, scanner QR code, setlist et mix IEM.",
+                              "downloadURL": download_url,
+                              "size": ipa_size,
+                              "minOSVersion": "16.0"
+                          }
+                      ],
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {
+                              "NSBluetoothAlwaysUsageDescription": "Connexion Bluetooth LE à l'ordinateur REAPER.",
+                              "NSCameraUsageDescription": "Scan du QR code d'appairage affiché dans REAPER."
+                          }
+                      }
+                  }
+              ],
+              "news": []
+          }
+
+          with open("dist/source.json", "w", encoding="utf-8") as f:
+              json.dump(source, f, indent=2, ensure_ascii=False)
+          print("Generated dist/source.json for", download_url)
+          PY
+
+      - name: Upload BandControl.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BandControl-iOS-${{ steps.ver.outputs.version }}
+          path: |
+            dist/BandControl.ipa
+            dist/source.json
+
+      - name: Publish GitHub Release (for SideStore 1-click updates)
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          gh release create "$TAG" \
+            dist/BandControl.ipa \
+            dist/source.json \
+            --title "BandControl iPhone ${TAG}" \
+            --notes "Build iOS non signé prêt pour **SideStore** / **AltStore Classic**.\n\n- Télécharge \`BandControl.ipa\` ci-dessous pour l'importer directement dans SideStore.\n- Ou ajoute la source permanente dans SideStore : \`https://github.com/${{ github.repository }}/releases/latest/download/source.json\`" \
+            --latest

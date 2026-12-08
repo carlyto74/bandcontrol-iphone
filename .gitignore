@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+BandControlKit/.build/
+BandControlKit/.swiftpm/
+build/
+dist/
+ios/BandControl.xcodeproj/
+*.ipa
+*.xcarchive

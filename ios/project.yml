@@ -1,0 +1,40 @@
+name: BandControl
+options:
+  bundleIdPrefix: com.bandcontrol
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  BandControlKit:
+    path: ../BandControlKit
+
+targets:
+  BandControl:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: ../BandControl_iPhone_Prototype/BandControl-iPhone
+      - path: Assets.xcassets
+    info:
+      path: Info.plist
+    dependencies:
+      - package: BandControlKit
+        product: BandControlKit
+    settings:
+      base:
+        PRODUCT_NAME: BandControl
+        PRODUCT_BUNDLE_IDENTIFIER: com.bandcontrol.iphone
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Automatic

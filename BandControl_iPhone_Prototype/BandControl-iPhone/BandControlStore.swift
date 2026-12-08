@@ -1,0 +1,622 @@
+import Foundation
+import SwiftUI
+import BandControlKit
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Modèle principal de l'application SwiftUI (iOS / macOS), raccordé à `BandControlKit`.
+///
+/// - Utilise le vrai modèle REAPER (`BandState`, `Track`, `ReceiveRow`, `Region`, `Marker`, `FaderLaw`).
+/// - Gère 3 modes de fonctionnement :
+///   1. **Mode Démo** (préchargé avec un vrai `BandStateSnapshot` réaliste pour tester l'interface hors ligne).
+///   2. **Connexion Bluetooth LE** (`BleLink`, mode principal sur iPhone).
+///   3. **Connexion TCP** (`TcpLink`, pour tester sur Mac ou Simulateur contre REAPER).
+/// - Conserve un journal de diagnostic consultable et copiable directement dans l'app (pratique sans Xcode USB).
+@MainActor
+public final class BandControlStore: ObservableObject {
+    public enum ConnectionMode: Equatable {
+        case demo
+        case connecting(String)
+        case connectedBLE(serverName: String)
+        case connectedTCP(serverName: String, address: String)
+        case disconnected(String)
+
+        public var badgeText: String {
+            switch self {
+            case .demo: return "Démo hors ligne"
+            case let .connecting(s): return s
+            case let .connectedBLE(name): return "\(name) (BLE)"
+            case let .connectedTCP(name, _): return "\(name) (TCP)"
+            case let .disconnected(reason): return reason
+            }
+        }
+
+        public var isLive: Bool {
+            switch self {
+            case .connectedBLE, .connectedTCP: return true
+            default: return false
+            }
+        }
+    }
+
+    @Published public private(set) var state: BandState
+    @Published public private(set) var connectionMode: ConnectionMode = .demo {
+        didSet { updateIdleTimer() }
+    }
+    @Published public var regionView: RegionView = .setlist
+    @Published public var selectedMixTrackID: UInt32? {
+        didSet {
+            if let id = selectedMixTrackID, let name = state.track(id: id)?.name {
+                UserDefaults.standard.set(name, forKey: Keys.preferredMixName)
+            }
+        }
+    }
+    @Published public var pairingCodeInput: String = ""
+    @Published public var pairedServerName: String = "REAPER"
+    @Published public var tcpAddressInput: String = "127.0.0.1:47011"
+    @Published public var clientName: String
+    @Published public private(set) var diagnosticLogs: [String] = []
+
+    private enum Keys {
+        static let clientName = "BandControl.clientName"
+        static let pairingCode = "BandControl.pairingCode"
+        static let serverName = "BandControl.serverName"
+        static let tcpAddress = "BandControl.tcpAddress"
+        static let lastSnapshot = "BandControl.lastSnapshot"
+        static let preferredMixName = "BandControl.preferredMixName"
+    }
+
+    private var bleLink: BleLink?
+    private var tcpLink: TcpLink?
+    private var tcpSession: ClientSession?
+    private let sessionLock = NSLock()
+    private var hasAttemptedAutoConnect = false
+
+    public init() {
+        #if os(macOS)
+        let defaultName = Host.current().localizedName ?? "Mac BandControl"
+        #else
+        let defaultName = "iPhone Musicien"
+        #endif
+
+        self.clientName = UserDefaults.standard.string(forKey: Keys.clientName) ?? defaultName
+        self.pairedServerName = UserDefaults.standard.string(forKey: Keys.serverName) ?? "REAPER"
+
+        let envSecret = ProcessInfo.processInfo.environment["BANDCONTROL_SECRET"]
+        let envTCP = ProcessInfo.processInfo.environment["BANDCONTROL_TCP"]
+        var initialCode = envSecret ?? UserDefaults.standard.string(forKey: Keys.pairingCode) ?? ""
+        var initialTCP = envTCP ?? UserDefaults.standard.string(forKey: Keys.tcpAddress) ?? "127.0.0.1:47011"
+
+        // Arguments CLI sur macOS (`swift run BandControlApp --secret <CODE>`)
+        let args = Array(CommandLine.arguments.dropFirst())
+        for (idx, a) in args.enumerated() {
+            if (a == "--secret" || a == "-s"), idx + 1 < args.count {
+                initialCode = args[idx + 1]
+            } else if (a == "--tcp" || a == "-t"), idx + 1 < args.count {
+                initialTCP = args[idx + 1]
+            } else if !a.hasPrefix("-"), a.count >= 26 {
+                initialCode = a
+            }
+        }
+        self.pairingCodeInput = initialCode
+        self.tcpAddressInput = initialTCP
+
+        // Si on a déjà vu un projet REAPER, on l'affiche en attendant la reconnexion ; sinon mode démo.
+        if let saved = BandState.fromSnapshotString(UserDefaults.standard.string(forKey: Keys.lastSnapshot)),
+           !initialCode.isEmpty {
+            self.state = saved
+            self.regionView = saved.defaultRegionView()
+            self.selectedMixTrackID = Self.pickInitialMixID(in: saved)
+            self.connectionMode = .disconnected("Hors ligne (dernier état)")
+        } else {
+            let demo = Self.makeDemoState()
+            self.state = demo
+            self.selectedMixTrackID = demo.groups().iemOutputs.first?.id ?? demo.outputs().first?.id
+        }
+    }
+
+    /// Appelé à l'apparition de la vue principale : sur iOS, reconnecte automatiquement en BLE si un code est enregistré.
+    public func autoConnectIfPaired() {
+        guard !hasAttemptedAutoConnect else { return }
+        hasAttemptedAutoConnect = true
+        #if os(iOS)
+        if !pairingCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            appendLog("Reconnexion Bluetooth automatique au lancement…")
+            connectBLE()
+        }
+        #endif
+    }
+
+    /// Gère l'ouverture d'un lien `bandcontrol://pair?s=...&n=...` (ex. scanné par l'app Appareil photo iOS).
+    public func handleIncomingURL(_ url: URL) {
+        let raw = url.absoluteString
+        guard raw.hasPrefix("bandcontrol://pair?") else { return }
+        applyScannedPairingPayload(raw)
+    }
+
+    /// Traite un QR code ou un code Base32 scanné et lance immédiatement la connexion BLE (ou TCP si `&t=` présent).
+    public func applyScannedPairingPayload(_ payload: String) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("bandcontrol://") {
+            do {
+                let info = try PairingInfo(url: trimmed)
+                pairingCodeInput = info.secret.displayCode
+                if !info.name.isEmpty { pairedServerName = info.name }
+                if let t = info.tcp, !t.isEmpty {
+                    tcpAddressInput = t
+                    appendLog("QR code scanné (« \(pairedServerName) », TCP \(t))")
+                    connectTCP()
+                } else {
+                    appendLog("QR code scanné (« \(pairedServerName) »)")
+                    connectBLE()
+                }
+                return
+            } catch {
+                appendLog("QR code non reconnu : \(error)")
+                connectionMode = .disconnected("QR code invalide")
+                return
+            }
+        }
+        // Sinon, tentative comme code Base32 brut
+        if let secret = try? PairingSecret(code: trimmed) {
+            pairingCodeInput = secret.displayCode
+            appendLog("Code d'appairage scanné")
+            connectBLE()
+        } else {
+            connectionMode = .disconnected("Code d'appairage invalide")
+        }
+    }
+
+    /// URL `bandcontrol://pair?...` prête à être affichée en QR code pour appairer un autre musicien du groupe.
+    public var sharePairingURL: String? {
+        guard let secret = try? parsePairingInput() else { return nil }
+        return PairingInfo(secret: secret, name: pairedServerName).url
+    }
+
+    public var copyableLogs: String {
+        diagnosticLogs.joined(separator: "\n")
+    }
+
+    public func clearLogs() {
+        diagnosticLogs.removeAll()
+    }
+
+    // MARK: - Sélecteurs pour la vue SwiftUI
+
+    public var iemMixes: [Track] {
+        let g = state.groups().iemOutputs
+        return g.isEmpty ? state.outputs() : g
+    }
+
+    public var currentMix: Track? {
+        if let id = selectedMixTrackID, let t = state.track(id: id), t.output {
+            return t
+        }
+        return iemMixes.first
+    }
+
+    public var currentMixReceives: [ReceiveRow] {
+        guard let mix = currentMix else { return [] }
+        return state.receives(of: mix)
+    }
+
+    public var displayedRegions: [Region] {
+        state.regions(in: regionView)
+    }
+
+    public var activeRegion: Region? {
+        state.currentRegion(posMs: Int64(state.transport.posMs))
+    }
+
+    public var activeMarker: Marker? {
+        state.currentMarker(posMs: Int64(state.transport.posMs))
+    }
+
+    // MARK: - Actions de transport & setlist
+
+    public func togglePlayback() {
+        let action: TransportAction = state.isPlaying ? .pause : .play
+        if connectionMode == .demo {
+            var t = state.transport
+            t.state = state.isPlaying ? .paused : .playing
+            state = state.applying(.transport(t), nowMs: Self.nowMs())
+        } else {
+            send(.transport(action))
+        }
+    }
+
+    public func stop() {
+        if connectionMode == .demo {
+            var t = state.transport
+            t.state = .stopped
+            state = state.applying(.transport(t), nowMs: Self.nowMs())
+        } else {
+            send(.transport(.stop))
+        }
+    }
+
+    public func toggleRepeat() {
+        if connectionMode == .demo {
+            var t = state.transport
+            t.repeatOn.toggle()
+            state = state.applying(.transport(t), nowMs: Self.nowMs())
+        } else {
+            send(.transport(.toggleRepeat))
+        }
+    }
+
+    public func selectRegion(_ region: Region, marker: Marker? = nil) {
+        if connectionMode == .demo {
+            var t = state.transport
+            t.posMs = marker?.posMs ?? region.startMs
+            state = state.applying(.transport(t), nowMs: Self.nowMs())
+        } else {
+            send(.goto(region: region.id, marker: marker?.id))
+        }
+    }
+
+    public func stepPrevious() {
+        let pos = Int64(state.transport.posMs)
+        let grace = state.isPlaying ? BandState.previousGraceMs : 100
+        if let target = state.previousTarget(posMs: pos, graceMs: grace, view: regionView) {
+            selectRegion(target.region, marker: target.marker)
+        }
+    }
+
+    public func stepNext() {
+        let pos = Int64(state.transport.posMs)
+        if let target = state.nextTarget(posMs: pos, view: regionView) {
+            selectRegion(target.region, marker: target.marker)
+        }
+    }
+
+    // MARK: - Actions de mixage IEM (avec FaderLaw)
+
+    /// Met à jour la position du fader (`0.0...1.0` selon `FaderLaw`) d'un receive du mix IEM sélectionné.
+    public func setReceiveFaderPosition(_ position: Float, row: ReceiveRow) {
+        guard let mix = currentMix else { return }
+        let gain = FaderLaw.positionToGain(position)
+        let delta = GainDelta(
+            tracks: [],
+            receives: [ReceiveGain(track: mix.id, index: row.index, volume: gain, mute: row.mute)]
+        )
+        state = state.applying(.gains(delta), nowMs: Self.nowMs())
+        if connectionMode.isLive {
+            send(.setReceive(track: mix.id, index: row.index, src: row.source.id, volume: gain, mute: nil))
+        }
+    }
+
+    public func toggleReceiveMute(row: ReceiveRow) {
+        guard let mix = currentMix else { return }
+        let newMute = !row.mute
+        let delta = GainDelta(
+            tracks: [],
+            receives: [ReceiveGain(track: mix.id, index: row.index, volume: row.volume, mute: newMute)]
+        )
+        state = state.applying(.gains(delta), nowMs: Self.nowMs())
+        if connectionMode.isLive {
+            send(.setReceive(track: mix.id, index: row.index, src: row.source.id, volume: nil, mute: newMute))
+        }
+    }
+
+    /// Met à jour le fader Master du mix IEM sélectionné (`0.0...1.0` selon `FaderLaw`).
+    public func setMasterFaderPosition(_ position: Float) {
+        guard let mix = currentMix else { return }
+        let gain = FaderLaw.positionToGain(position)
+        let delta = GainDelta(tracks: [TrackGain(track: mix.id, volume: gain)], receives: [])
+        state = state.applying(.gains(delta), nowMs: Self.nowMs())
+        if connectionMode.isLive {
+            send(.setTrackVolume(track: mix.id, volume: gain))
+        }
+    }
+
+    // MARK: - Connexion Bluetooth LE & TCP
+
+    public func parsePairingInput() throws -> PairingSecret {
+        let trimmed = pairingCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("bandcontrol://") {
+            let info = try PairingInfo(url: trimmed)
+            if let t = info.tcp { tcpAddressInput = t }
+            if !info.name.isEmpty { pairedServerName = info.name }
+            return info.secret
+        }
+        return try PairingSecret(code: trimmed)
+    }
+
+    public func connectBLE() {
+        disconnect()
+        do {
+            let secret = try parsePairingInput()
+            savePreferences()
+            appendLog("Démarrage BLE (UUID \(BandCrypto.serviceUUIDString(secret)))")
+            let link = BleLink(secret: secret, clientName: clientName)
+            link.onLog = { [weak self] msg in
+                Task { @MainActor in
+                    self?.appendLog(msg)
+                }
+            }
+            link.onStatusChange = { [weak self] status in
+                Task { @MainActor in
+                    self?.handleBLEStatus(status)
+                }
+            }
+            link.onMessage = { [weak self] msg in
+                Task { @MainActor in
+                    self?.applyServerMessage(msg)
+                }
+            }
+            self.bleLink = link
+            link.start()
+        } catch {
+            appendLog("Code d'appairage invalide")
+            connectionMode = .disconnected("Code d'appairage invalide")
+        }
+    }
+
+    public func connectTCP() {
+        disconnect()
+        let secret: PairingSecret
+        do {
+            secret = try parsePairingInput()
+        } catch {
+            appendLog("Code d'appairage invalide")
+            connectionMode = .disconnected("Code d'appairage invalide")
+            return
+        }
+        savePreferences()
+        let address = tcpAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        connectionMode = .connecting("Connexion TCP à \(address)…")
+        appendLog("Connexion TCP à \(address)…")
+
+        let name = clientName
+        Thread.detachNewThread { [weak self] in
+            let link: TcpLink
+            do {
+                link = try TcpLink(address: address)
+            } catch {
+                Task { @MainActor in
+                    self?.appendLog("TCP injoignable : \(error)")
+                    self?.connectionMode = .disconnected("TCP injoignable (\(address))")
+                }
+                return
+            }
+
+            let session = ClientSession(secret: secret, name: name, maxPacket: link.maxPacket)
+            Task { @MainActor in
+                self?.tcpLink = link
+                self?.tcpSession = session
+            }
+
+            do {
+                try link.send(session.hello())
+            } catch {
+                Task { @MainActor in
+                    self?.appendLog("Erreur envoi Hello TCP")
+                    self?.connectionMode = .disconnected("Erreur d'envoi Hello TCP")
+                }
+                return
+            }
+
+            while true {
+                guard let packet = try? link.receivePacket() else {
+                    Task { @MainActor in
+                        if case .connectedTCP = self?.connectionMode {
+                            self?.appendLog("Connexion TCP fermée")
+                            self?.connectionMode = .disconnected("Connexion TCP fermée")
+                        }
+                    }
+                    break
+                }
+
+                guard let self else { break }
+                self.sessionLock.lock()
+                let events = try? session.receive(packet)
+                self.sessionLock.unlock()
+
+                guard let events else {
+                    link.close()
+                    Task { @MainActor in
+                        self.appendLog("Erreur d'authentification TCP")
+                        self.connectionMode = .disconnected("Erreur d'authentification")
+                    }
+                    break
+                }
+
+                for event in events {
+                    switch event {
+                    case let .send(packets):
+                        try? link.send(packets)
+                    case let .authenticated(_, serverName):
+                        Task { @MainActor in
+                            self.pairedServerName = serverName
+                            UserDefaults.standard.set(serverName, forKey: Keys.serverName)
+                            self.appendLog("Authentifié TCP sur « \(serverName) »")
+                            self.connectionMode = .connectedTCP(serverName: serverName, address: address)
+                        }
+                    case let .message(msg):
+                        Task { @MainActor in
+                            self.applyServerMessage(msg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public func disconnect() {
+        bleLink?.stop()
+        bleLink = nil
+        tcpLink?.close()
+        tcpLink = nil
+        tcpSession = nil
+    }
+
+    public func switchToDemo() {
+        disconnect()
+        let demo = Self.makeDemoState()
+        state = demo
+        selectedMixTrackID = demo.groups().iemOutputs.first?.id ?? demo.outputs().first?.id
+        connectionMode = .demo
+    }
+
+    private func send(_ command: ClientMessage) {
+        if let bleLink {
+            bleLink.send(command)
+        } else if let tcpLink, let tcpSession {
+            sessionLock.lock()
+            let packets = try? tcpSession.send(command)
+            sessionLock.unlock()
+            if let packets {
+                try? tcpLink.send(packets)
+            }
+        }
+    }
+
+    private func applyServerMessage(_ msg: ServerMessage) {
+        if case .goodbye = msg {
+            disconnect()
+            connectionMode = .disconnected("Déconnecté par REAPER")
+            return
+        }
+        let wasLoaded = state.loaded
+        state = state.applying(msg, nowMs: Self.nowMs())
+        if case .state = msg {
+            if !wasLoaded {
+                regionView = state.defaultRegionView()
+            }
+            UserDefaults.standard.set(state.toSnapshotString(), forKey: Keys.lastSnapshot)
+            appendLog("État reçu : \(state.tracks.count) pistes, \(state.regions.count) morceaux")
+        }
+        if selectedMixTrackID == nil || state.track(id: selectedMixTrackID!) == nil {
+            selectedMixTrackID = Self.pickInitialMixID(in: state)
+        }
+    }
+
+    private func handleBLEStatus(_ status: BleLink.Status) {
+        switch status {
+        case .idle:
+            break
+        case let .bluetoothUnavailable(reason):
+            connectionMode = .disconnected(reason)
+        case .scanning:
+            connectionMode = .connecting("Recherche Bluetooth REAPER…")
+        case let .connecting(name):
+            connectionMode = .connecting("Connexion à \(name)…")
+        case let .authenticating(name):
+            connectionMode = .connecting("Authentification \(name)…")
+        case let .ready(serverName, _):
+            pairedServerName = serverName
+            UserDefaults.standard.set(serverName, forKey: Keys.serverName)
+            connectionMode = .connectedBLE(serverName: serverName)
+        case let .disconnected(reason, _):
+            connectionMode = .disconnected(reason)
+        }
+    }
+
+    private func updateIdleTimer() {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = connectionMode.isLive
+        #endif
+    }
+
+    private func appendLog(_ message: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        diagnosticLogs.append("[\(f.string(from: Date()))] \(message)")
+        if diagnosticLogs.count > 60 {
+            diagnosticLogs.removeFirst(diagnosticLogs.count - 60)
+        }
+    }
+
+    private func savePreferences() {
+        UserDefaults.standard.set(clientName, forKey: Keys.clientName)
+        UserDefaults.standard.set(pairingCodeInput, forKey: Keys.pairingCode)
+        UserDefaults.standard.set(pairedServerName, forKey: Keys.serverName)
+        UserDefaults.standard.set(tcpAddressInput, forKey: Keys.tcpAddress)
+    }
+
+    private static func pickInitialMixID(in state: BandState) -> UInt32? {
+        let mixes = state.groups().iemOutputs.isEmpty ? state.outputs() : state.groups().iemOutputs
+        if let preferredName = UserDefaults.standard.string(forKey: Keys.preferredMixName),
+           let match = mixes.first(where: { $0.name == preferredName }) {
+            return match.id
+        }
+        return mixes.first?.id
+    }
+
+    private static func nowMs() -> Int64 {
+        Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
+    }
+
+    // MARK: - Projet REAPER de démonstration réaliste
+
+    public static func makeDemoState() -> BandState {
+        let snapshot = BandStateSnapshot(
+            tracks: [
+                Track(id: 1, number: 1, name: "Inputs", volume: 1.0),
+                Track(id: 2, number: 2, name: "Batterie", color: 0xFF6B35, volume: 1.0, parent: 1),
+                Track(id: 3, number: 3, name: "Basse", color: 0x3A86FF, volume: 1.0, parent: 1),
+                Track(id: 4, number: 4, name: "Guitare", color: 0x8338EC, volume: 1.0, parent: 1),
+                Track(id: 5, number: 5, name: "Claviers", color: 0x06D6A0, volume: 1.0, parent: 1),
+                Track(id: 6, number: 6, name: "Voix Lead", color: 0xFF006E, volume: 1.0, parent: 1),
+                Track(id: 7, number: 7, name: "Séquences", color: 0xFFBE0B, volume: 1.0, parent: 1),
+                Track(id: 8, number: 8, name: "Clic", color: 0xADB5BD, volume: 1.0, parent: 1),
+                Track(id: 20, number: 9, name: "IEMs", volume: 1.0),
+                Track(
+                    id: 21,
+                    number: 10,
+                    name: "Mon Retour (IEM 1)",
+                    volume: 1.0, // 0.0 dB
+                    output: true,
+                    receives: [
+                        Receive(src: 2, volume: FaderLaw.dbToGain(-2.0), mute: false),
+                        Receive(src: 3, volume: FaderLaw.dbToGain(-4.5), mute: false),
+                        Receive(src: 4, volume: FaderLaw.dbToGain(-3.0), mute: false),
+                        Receive(src: 5, volume: FaderLaw.dbToGain(-8.0), mute: false),
+                        Receive(src: 6, volume: FaderLaw.dbToGain(+1.5), mute: false),
+                        Receive(src: 7, volume: FaderLaw.dbToGain(-6.0), mute: false),
+                        Receive(src: 8, volume: FaderLaw.dbToGain(-10.0), mute: false),
+                    ],
+                    parent: 20
+                ),
+                Track(
+                    id: 22,
+                    number: 11,
+                    name: "Batteur (IEM 2)",
+                    volume: FaderLaw.dbToGain(-1.5),
+                    output: true,
+                    receives: [
+                        Receive(src: 2, volume: FaderLaw.dbToGain(0.0), mute: false),
+                        Receive(src: 3, volume: FaderLaw.dbToGain(-1.0), mute: false),
+                        Receive(src: 6, volume: FaderLaw.dbToGain(-4.0), mute: false),
+                        Receive(src: 7, volume: FaderLaw.dbToGain(-2.0), mute: false),
+                        Receive(src: 8, volume: FaderLaw.dbToGain(+3.0), mute: false),
+                    ],
+                    parent: 20
+                ),
+            ],
+            regions: [
+                Region(id: 1, name: "01 · Ouverture", startMs: 0, endMs: 195_000, color: 0x3A86FF),
+                Region(id: 2, name: "02 · Horizon Nocturne", startMs: 200_000, endMs: 410_000, color: 0x8338EC),
+                Region(id: 3, name: "03 · Rappel Final", startMs: 420_000, endMs: 630_000, color: 0xFF6B35),
+            ],
+            markers: [
+                Marker(id: 1, name: "Intro", posMs: 0),
+                Marker(id: 2, name: "Couplet 1", posMs: 32_000),
+                Marker(id: 3, name: "Refrain", posMs: 78_000),
+                Marker(id: 4, name: "Intro", posMs: 200_000),
+                Marker(id: 5, name: "Pont", posMs: 310_000),
+                Marker(id: 6, name: "Solo", posMs: 500_000),
+            ],
+            regionOrder: [
+                RegionOrder(id: 1, disabled: false),
+                RegionOrder(id: 2, disabled: false),
+                RegionOrder(id: 3, disabled: false),
+            ]
+        )
+        return BandState()
+            .applying(.state(snapshot), nowMs: 0)
+            .applying(.transport(TransportStatus(state: .stopped, posMs: 0)), nowMs: 0)
+    }
+}
