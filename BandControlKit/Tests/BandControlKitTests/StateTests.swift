@@ -122,4 +122,64 @@ struct StateTests {
             #expect(abs(backDB - db) < 0.01)
         }
     }
+
+    @Test("REC inputs, Backing Tracks exclusion from monitor receives with preserved slot indices, and dynamic updates")
+    func testRecInputsAndBackingTracks() {
+        let initial = BandStateSnapshot(
+            tracks: [
+                Track(id: 1, number: 1, name: "REC", volume: 1.0),
+                Track(id: 2, number: 2, name: "Drums", volume: 1.0, parent: 1),
+                Track(id: 3, number: 3, name: "Bass", volume: 1.0, parent: 1),
+                Track(id: 4, number: 4, name: "Vocals", volume: 1.0, parent: 1),
+                Track(id: 10, number: 5, name: "Backing Tracks", volume: 1.0),
+                Track(id: 11, number: 6, name: "BT Drums", volume: 0.0, parent: 10),
+                Track(id: 12, number: 7, name: "BT Bass", volume: 1.0, parent: 10),
+                Track(id: 20, number: 8, name: "IEM OUT", volume: 1.0),
+                Track(
+                    id: 21,
+                    number: 9,
+                    name: "Singer",
+                    volume: 1.0,
+                    output: true,
+                    receives: [
+                        Receive(src: 2, volume: 0.8, mute: false),   // slot 0: Drums
+                        Receive(src: 11, volume: 1.0, mute: false),  // slot 1: BT Drums (must be hidden)
+                        Receive(src: 3, volume: 0.7, mute: false),   // slot 2: Bass (must keep index 2!)
+                        Receive(src: 12, volume: 0.9, mute: false),  // slot 3: BT Bass (must be hidden)
+                        Receive(src: 4, volume: 1.0, mute: false),   // slot 4: Vocals (must keep index 4!)
+                    ],
+                    parent: 20
+                ),
+            ]
+        )
+
+        var state = BandState().applying(.state(initial), nowMs: 0)
+        let groups = state.groups()
+        #expect(groups.inputs.map(\.name) == ["Drums", "Bass", "Vocals"])
+        #expect(groups.backingTracks.map(\.name) == ["BT Drums", "BT Bass"])
+        #expect(groups.iemOutputs.map(\.name) == ["Singer"])
+
+        // Monitor receives exclude backing tracks while preserving original REAPER receive indices (0, 2, 4)
+        let singer = groups.iemOutputs[0]
+        let monitorRows = state.monitorReceives(of: singer)
+        #expect(monitorRows.map(\.source.name) == ["Drums", "Bass", "Vocals"])
+        #expect(monitorRows.map(\.index) == [0, 2, 4])
+
+        // Dynamic project structure change: add Piano in REC, rename Vocals -> Lead Vocals, remove BT Drums
+        var updatedTracks = initial.tracks.filter { $0.id != 11 }
+        if let vIdx = updatedTracks.firstIndex(where: { $0.id == 4 }) {
+            updatedTracks[vIdx].name = "Lead Vocals"
+        }
+        updatedTracks.insert(Track(id: 5, number: 5, name: "Piano", volume: 1.0, parent: 1), at: 4)
+        state = state.applying(.state(BandStateSnapshot(tracks: updatedTracks)), nowMs: 1000)
+
+        let updatedGroups = state.groups()
+        #expect(updatedGroups.inputs.map(\.name) == ["Drums", "Bass", "Lead Vocals", "Piano"])
+        #expect(updatedGroups.backingTracks.map(\.name) == ["BT Bass"])
+
+        // Custom folder keywords override
+        let customPattern = FolderRules.pattern(fromKeywords: "ENREGISTREMENT, LIVE", fallback: FolderRules.defaultInputsPattern)
+        let customRules = FolderRules(inputsPattern: customPattern)
+        #expect(state.groups(rules: customRules).inputs.isEmpty)
+    }
 }

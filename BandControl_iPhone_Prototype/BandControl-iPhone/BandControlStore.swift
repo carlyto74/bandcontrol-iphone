@@ -56,6 +56,12 @@ public final class BandControlStore: ObservableObject {
     @Published public var pairedServerName: String = "REAPER"
     @Published public var tcpAddressInput: String = "127.0.0.1:47011"
     @Published public var clientName: String
+    @Published public var inputsFolderKeywords: String {
+        didSet { UserDefaults.standard.set(inputsFolderKeywords, forKey: Keys.inputsFolderKeywords) }
+    }
+    @Published public var backingFolderKeywords: String {
+        didSet { UserDefaults.standard.set(backingFolderKeywords, forKey: Keys.backingFolderKeywords) }
+    }
     @Published public private(set) var diagnosticLogs: [String] = []
 
     private enum Keys {
@@ -65,8 +71,15 @@ public final class BandControlStore: ObservableObject {
         static let tcpAddress = "BandControl.tcpAddress"
         static let lastSnapshot = "BandControl.lastSnapshot"
         static let preferredMixName = "BandControl.preferredMixName"
+        static let inputsFolderKeywords = "BandControl.inputsFolderKeywords"
+        static let backingFolderKeywords = "BandControl.backingFolderKeywords"
+        static let rememberedBackingGains = "BandControl.rememberedBackingGains"
     }
 
+    /// Seuil linéaire au-dessus duquel une piste Backing Track est considérée active (> -60 dB).
+    private static let activeBackingMinGain: Float = 0.001
+
+    private var rememberedBackingGains: [String: Float] = [:]
     private var bleLink: BleLink?
     private var tcpLink: TcpLink?
     private var tcpSession: ClientSession?
@@ -82,6 +95,11 @@ public final class BandControlStore: ObservableObject {
 
         self.clientName = UserDefaults.standard.string(forKey: Keys.clientName) ?? defaultName
         self.pairedServerName = UserDefaults.standard.string(forKey: Keys.serverName) ?? "REAPER"
+        self.inputsFolderKeywords = UserDefaults.standard.string(forKey: Keys.inputsFolderKeywords) ?? ""
+        self.backingFolderKeywords = UserDefaults.standard.string(forKey: Keys.backingFolderKeywords) ?? ""
+        if let savedGains = UserDefaults.standard.dictionary(forKey: Keys.rememberedBackingGains) as? [String: Double] {
+            self.rememberedBackingGains = savedGains.mapValues { Float($0) }
+        }
 
         let envSecret = ProcessInfo.processInfo.environment["BANDCONTROL_SECRET"]
         let envTCP = ProcessInfo.processInfo.environment["BANDCONTROL_TCP"]
@@ -103,17 +121,28 @@ public final class BandControlStore: ObservableObject {
         self.tcpAddressInput = initialTCP
 
         // Si on a déjà vu un projet REAPER, on l'affiche en attendant la reconnexion ; sinon mode démo.
+        let initialRules = FolderRules(
+            inputsPattern: FolderRules.pattern(
+                fromKeywords: UserDefaults.standard.string(forKey: Keys.inputsFolderKeywords) ?? "",
+                fallback: FolderRules.defaultInputsPattern
+            ),
+            backingPattern: FolderRules.pattern(
+                fromKeywords: UserDefaults.standard.string(forKey: Keys.backingFolderKeywords) ?? "",
+                fallback: FolderRules.defaultBackingPattern
+            )
+        )
         if let saved = BandState.fromSnapshotString(UserDefaults.standard.string(forKey: Keys.lastSnapshot)),
            !initialCode.isEmpty {
             self.state = saved
             self.regionView = saved.defaultRegionView()
-            self.selectedMixTrackID = Self.pickInitialMixID(in: saved)
+            self.selectedMixTrackID = Self.pickInitialMixID(in: saved, rules: initialRules)
             self.connectionMode = .disconnected("Hors ligne (dernier état)")
         } else {
             let demo = Self.makeDemoState()
             self.state = demo
-            self.selectedMixTrackID = demo.groups().iemOutputs.first?.id ?? demo.outputs().first?.id
+            self.selectedMixTrackID = demo.groups(rules: initialRules).iemOutputs.first?.id ?? demo.outputs().first?.id
         }
+        captureActiveBackingGains()
     }
 
     /// Appelé à l'apparition de la vue principale : sur iOS, reconnecte automatiquement en BLE si un code est enregistré.
@@ -184,9 +213,30 @@ public final class BandControlStore: ObservableObject {
 
     // MARK: - Sélecteurs pour la vue SwiftUI
 
+    public var folderRules: FolderRules {
+        FolderRules(
+            inputsPattern: FolderRules.pattern(
+                fromKeywords: inputsFolderKeywords,
+                fallback: FolderRules.defaultInputsPattern
+            ),
+            backingPattern: FolderRules.pattern(
+                fromKeywords: backingFolderKeywords,
+                fallback: FolderRules.defaultBackingPattern
+            )
+        )
+    }
+
     public var iemMixes: [Track] {
-        let g = state.groups().iemOutputs
+        let g = state.groups(rules: folderRules).iemOutputs
         return g.isEmpty ? state.outputs() : g
+    }
+
+    public var backingTracks: [Track] {
+        state.groups(rules: folderRules).backingTracks
+    }
+
+    public var inputTracks: [Track] {
+        state.groups(rules: folderRules).inputs
     }
 
     public var currentMix: Track? {
@@ -196,9 +246,10 @@ public final class BandControlStore: ObservableObject {
         return iemMixes.first
     }
 
+    /// Sources du mix IEM sélectionné, sans les pistes de Backing Tracks (gérées dans leur onglet dédié).
     public var currentMixReceives: [ReceiveRow] {
         guard let mix = currentMix else { return [] }
-        return state.receives(of: mix)
+        return state.monitorReceives(of: mix, rules: folderRules)
     }
 
     public var displayedRegions: [Region] {
@@ -303,11 +354,68 @@ public final class BandControlStore: ObservableObject {
     /// Met à jour le fader Master du mix IEM sélectionné (`0.0...1.0` selon `FaderLaw`).
     public func setMasterFaderPosition(_ position: Float) {
         guard let mix = currentMix else { return }
+        setTrackGain(FaderLaw.positionToGain(position), trackID: mix.id)
+    }
+
+    // MARK: - Actions Backing Tracks & Inputs (REC)
+
+    /// Indique si une piste de Backing Track est actuellement active (audible, au-dessus de -60 dB).
+    public func isBackingTrackOn(_ track: Track) -> Bool {
+        track.volume >= Self.activeBackingMinGain
+    }
+
+    /// Bascule une piste de Backing Track entre OFF (`-inf dB`) et ON (dernier niveau mémorisé, `0.0 dB` par défaut).
+    public func setBackingTrackEnabled(_ enabled: Bool, track: Track) {
+        if enabled {
+            let restored = rememberedBackingGains[track.name].flatMap { $0 >= Self.activeBackingMinGain ? $0 : nil } ?? 1.0
+            rememberBackingGain(restored, forTrackNamed: track.name)
+            setTrackGain(restored, trackID: track.id)
+        } else {
+            if track.volume >= Self.activeBackingMinGain {
+                rememberBackingGain(track.volume, forTrackNamed: track.name)
+            }
+            setTrackGain(0.0, trackID: track.id)
+        }
+    }
+
+    /// Ajuste le fader d'une piste de Backing Track (`0.0...1.0` selon `FaderLaw`) et mémorise son niveau ON.
+    public func setBackingTrackFaderPosition(_ position: Float, track: Track) {
         let gain = FaderLaw.positionToGain(position)
-        let delta = GainDelta(tracks: [TrackGain(track: mix.id, volume: gain)], receives: [])
+        if gain >= Self.activeBackingMinGain {
+            rememberBackingGain(gain, forTrackNamed: track.name)
+        }
+        setTrackGain(gain, trackID: track.id)
+    }
+
+    /// Ajuste le fader de gain d'une piste Input (`REC` / `INPUTS`, `0.0...1.0` selon `FaderLaw`).
+    public func setInputTrackFaderPosition(_ position: Float, track: Track) {
+        setTrackGain(FaderLaw.positionToGain(position), trackID: track.id)
+    }
+
+    private func setTrackGain(_ gain: Float, trackID: UInt32) {
+        let delta = GainDelta(tracks: [TrackGain(track: trackID, volume: gain)], receives: [])
         state = state.applying(.gains(delta), nowMs: Self.nowMs())
         if connectionMode.isLive {
-            send(.setTrackVolume(track: mix.id, volume: gain))
+            send(.setTrackVolume(track: trackID, volume: gain))
+        }
+    }
+
+    private func rememberBackingGain(_ gain: Float, forTrackNamed name: String) {
+        guard !name.isEmpty, gain >= Self.activeBackingMinGain else { return }
+        rememberedBackingGains[name] = gain
+        UserDefaults.standard.set(rememberedBackingGains.mapValues { Double($0) }, forKey: Keys.rememberedBackingGains)
+    }
+
+    private func captureActiveBackingGains() {
+        var changed = false
+        for bt in backingTracks where bt.volume >= Self.activeBackingMinGain {
+            if rememberedBackingGains[bt.name] != bt.volume {
+                rememberedBackingGains[bt.name] = bt.volume
+                changed = true
+            }
+        }
+        if changed {
+            UserDefaults.standard.set(rememberedBackingGains.mapValues { Double($0) }, forKey: Keys.rememberedBackingGains)
         }
     }
 
@@ -456,7 +564,8 @@ public final class BandControlStore: ObservableObject {
         disconnect()
         let demo = Self.makeDemoState()
         state = demo
-        selectedMixTrackID = demo.groups().iemOutputs.first?.id ?? demo.outputs().first?.id
+        selectedMixTrackID = demo.groups(rules: folderRules).iemOutputs.first?.id ?? demo.outputs().first?.id
+        captureActiveBackingGains()
         connectionMode = .demo
     }
 
@@ -481,6 +590,7 @@ public final class BandControlStore: ObservableObject {
         }
         let wasLoaded = state.loaded
         state = state.applying(msg, nowMs: Self.nowMs())
+        captureActiveBackingGains()
         if case .state = msg {
             if !wasLoaded {
                 regionView = state.defaultRegionView()
@@ -489,7 +599,7 @@ public final class BandControlStore: ObservableObject {
             appendLog("État reçu : \(state.tracks.count) pistes, \(state.regions.count) morceaux")
         }
         if selectedMixTrackID == nil || state.track(id: selectedMixTrackID!) == nil {
-            selectedMixTrackID = Self.pickInitialMixID(in: state)
+            selectedMixTrackID = Self.pickInitialMixID(in: state, rules: folderRules)
         }
     }
 
@@ -536,8 +646,9 @@ public final class BandControlStore: ObservableObject {
         UserDefaults.standard.set(tcpAddressInput, forKey: Keys.tcpAddress)
     }
 
-    private static func pickInitialMixID(in state: BandState) -> UInt32? {
-        let mixes = state.groups().iemOutputs.isEmpty ? state.outputs() : state.groups().iemOutputs
+    private static func pickInitialMixID(in state: BandState, rules: FolderRules = .default) -> UInt32? {
+        let grouped = state.groups(rules: rules).iemOutputs
+        let mixes = grouped.isEmpty ? state.outputs() : grouped
         if let preferredName = UserDefaults.standard.string(forKey: Keys.preferredMixName),
            let match = mixes.first(where: { $0.name == preferredName }) {
             return match.id
@@ -554,18 +665,23 @@ public final class BandControlStore: ObservableObject {
     public static func makeDemoState() -> BandState {
         let snapshot = BandStateSnapshot(
             tracks: [
-                Track(id: 1, number: 1, name: "Inputs", volume: 1.0),
+                Track(id: 1, number: 1, name: "REC", volume: 1.0),
                 Track(id: 2, number: 2, name: "Batterie", color: 0xFF6B35, volume: 1.0, parent: 1),
                 Track(id: 3, number: 3, name: "Basse", color: 0x3A86FF, volume: 1.0, parent: 1),
                 Track(id: 4, number: 4, name: "Guitare", color: 0x8338EC, volume: 1.0, parent: 1),
-                Track(id: 5, number: 5, name: "Claviers", color: 0x06D6A0, volume: 1.0, parent: 1),
+                Track(id: 5, number: 5, name: "Piano", color: 0x06D6A0, volume: 1.0, parent: 1),
                 Track(id: 6, number: 6, name: "Voix Lead", color: 0xFF006E, volume: 1.0, parent: 1),
-                Track(id: 7, number: 7, name: "Séquences", color: 0xFFBE0B, volume: 1.0, parent: 1),
-                Track(id: 8, number: 8, name: "Clic", color: 0xADB5BD, volume: 1.0, parent: 1),
-                Track(id: 20, number: 9, name: "IEMs", volume: 1.0),
+                Track(id: 8, number: 7, name: "Clic", color: 0xADB5BD, volume: 1.0),
+                Track(id: 10, number: 8, name: "Backing Tracks", volume: 1.0),
+                Track(id: 11, number: 9, name: "BT Batterie", color: 0xFF6B35, volume: 0.0, parent: 10),
+                Track(id: 12, number: 10, name: "BT Basse", color: 0x3A86FF, volume: 0.0, parent: 10),
+                Track(id: 13, number: 11, name: "BT Guitare", color: 0x8338EC, volume: 0.0, parent: 10),
+                Track(id: 14, number: 12, name: "BT Piano", color: 0x06D6A0, volume: FaderLaw.dbToGain(-2.0), parent: 10),
+                Track(id: 15, number: 13, name: "BT Voix", color: 0xFF006E, volume: 0.0, parent: 10),
+                Track(id: 20, number: 14, name: "IEM OUT", volume: 1.0),
                 Track(
                     id: 21,
-                    number: 10,
+                    number: 15,
                     name: "Mon Retour (IEM 1)",
                     volume: 1.0, // 0.0 dB
                     output: true,
@@ -573,16 +689,20 @@ public final class BandControlStore: ObservableObject {
                         Receive(src: 2, volume: FaderLaw.dbToGain(-2.0), mute: false),
                         Receive(src: 3, volume: FaderLaw.dbToGain(-4.5), mute: false),
                         Receive(src: 4, volume: FaderLaw.dbToGain(-3.0), mute: false),
-                        Receive(src: 5, volume: FaderLaw.dbToGain(-8.0), mute: false),
+                        Receive(src: 5, volume: FaderLaw.dbToGain(-5.0), mute: false),
                         Receive(src: 6, volume: FaderLaw.dbToGain(+1.5), mute: false),
-                        Receive(src: 7, volume: FaderLaw.dbToGain(-6.0), mute: false),
+                        Receive(src: 11, volume: 1.0, mute: false),
+                        Receive(src: 12, volume: 1.0, mute: false),
+                        Receive(src: 13, volume: 1.0, mute: false),
+                        Receive(src: 14, volume: 1.0, mute: false),
+                        Receive(src: 15, volume: 1.0, mute: false),
                         Receive(src: 8, volume: FaderLaw.dbToGain(-10.0), mute: false),
                     ],
                     parent: 20
                 ),
                 Track(
                     id: 22,
-                    number: 11,
+                    number: 16,
                     name: "Batteur (IEM 2)",
                     volume: FaderLaw.dbToGain(-1.5),
                     output: true,
@@ -590,7 +710,7 @@ public final class BandControlStore: ObservableObject {
                         Receive(src: 2, volume: FaderLaw.dbToGain(0.0), mute: false),
                         Receive(src: 3, volume: FaderLaw.dbToGain(-1.0), mute: false),
                         Receive(src: 6, volume: FaderLaw.dbToGain(-4.0), mute: false),
-                        Receive(src: 7, volume: FaderLaw.dbToGain(-2.0), mute: false),
+                        Receive(src: 14, volume: 1.0, mute: false),
                         Receive(src: 8, volume: FaderLaw.dbToGain(+3.0), mute: false),
                     ],
                     parent: 20

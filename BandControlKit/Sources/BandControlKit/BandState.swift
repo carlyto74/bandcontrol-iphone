@@ -49,14 +49,59 @@ public enum RegionView: String, CaseIterable, Equatable, Sendable {
     case setlist = "Setlist"
 }
 
+/// Folder name patterns used to classify REAPER tracks by role without hardcoding instrument names.
+public struct FolderRules: Equatable, Sendable, Codable {
+    public static let defaultInputsPattern = #"\b(inputs?|rec)\b"#
+    public static let defaultBackingPattern = #"\b(backing|backtracks?|bt)\b"#
+    public static let defaultFohPattern = #"\b(FOH|PA)\b"#
+    public static let defaultIemPattern = #"\bIEM\b|monitor"#
+
+    public static let `default` = FolderRules()
+
+    public var inputsPattern: String
+    public var backingPattern: String
+    public var fohPattern: String
+    public var iemPattern: String
+
+    public init(
+        inputsPattern: String = Self.defaultInputsPattern,
+        backingPattern: String = Self.defaultBackingPattern,
+        fohPattern: String = Self.defaultFohPattern,
+        iemPattern: String = Self.defaultIemPattern
+    ) {
+        self.inputsPattern = inputsPattern
+        self.backingPattern = backingPattern
+        self.fohPattern = fohPattern
+        self.iemPattern = iemPattern
+    }
+
+    /// Builds a word-boundary regex from comma-separated folder names/keywords, or returns `fallback` when blank.
+    public static func pattern(fromKeywords text: String, fallback: String) -> String {
+        let tokens = text
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { NSRegularExpression.escapedPattern(for: $0) }
+        guard !tokens.isEmpty else { return fallback }
+        return #"\b("# + tokens.joined(separator: "|") + #")\b"#
+    }
+}
+
 /// Tracks classified by role from the project's top-level folder layout.
 public struct TrackGroups: Equatable, Sendable {
     public var inputs: [Track]
+    public var backingTracks: [Track]
     public var iemOutputs: [Track]
     public var fohOutputs: [Track]
 
-    public init(inputs: [Track] = [], iemOutputs: [Track] = [], fohOutputs: [Track] = []) {
+    public init(
+        inputs: [Track] = [],
+        backingTracks: [Track] = [],
+        iemOutputs: [Track] = [],
+        fohOutputs: [Track] = []
+    ) {
         self.inputs = inputs
+        self.backingTracks = backingTracks
         self.iemOutputs = iemOutputs
         self.fohOutputs = fohOutputs
     }
@@ -278,7 +323,14 @@ public struct BandState: Equatable, Sendable {
         }
     }
 
-    public func groups() -> TrackGroups {
+    /// Receives of `output` excluding backing tracks, preserving each receive's original REAPER slot `index`.
+    public func monitorReceives(of output: Track, rules: FolderRules = .default) -> [ReceiveRow] {
+        let backingIDs = Set(groups(rules: rules).backingTracks.map(\.id))
+        guard !backingIDs.isEmpty else { return receives(of: output) }
+        return receives(of: output).filter { !backingIDs.contains($0.source.id) }
+    }
+
+    public func groups(rules: FolderRules = .default) -> TrackGroups {
         let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
 
         func ancestors(of track: Track) -> [Track] {
@@ -295,23 +347,45 @@ public struct BandState: Equatable, Sendable {
         let topFolders = tracks.filter { folderIDs.contains($0.id) && $0.parent == nil }
 
         func matches(_ name: String, pattern: String) -> Bool {
-            name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            if let range = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+                return !range.isEmpty
+            }
+            return false
         }
 
-        let inputFolderIDs = Set(topFolders.filter { matches($0.name, pattern: #"\binputs?\b"#) }.map(\.id))
-        let fohFolderIDs = Set(topFolders.filter { matches($0.name, pattern: #"\b(FOH|PA)\b"#) }.map(\.id))
+        let backingFolderIDs = Set(
+            tracks.filter { folderIDs.contains($0.id) && matches($0.name, pattern: rules.backingPattern) }.map(\.id)
+        )
+        let backingTracks = tracks.filter { t in
+            !folderIDs.contains(t.id)
+                && !t.output
+                && ancestors(of: t).contains(where: { backingFolderIDs.contains($0.id) })
+        }
+        let backingTrackIDs = Set(backingTracks.map(\.id))
 
-        let inputs = tracks.filter { $0.parent.map(inputFolderIDs.contains) ?? false }
+        let inputFolderIDs = Set(
+            topFolders
+                .filter { matches($0.name, pattern: rules.inputsPattern) && !backingFolderIDs.contains($0.id) }
+                .map(\.id)
+        )
+        let fohFolderIDs = Set(topFolders.filter { matches($0.name, pattern: rules.fohPattern) }.map(\.id))
+
+        let inputs = tracks.filter { t in
+            (t.parent.map(inputFolderIDs.contains) ?? false)
+                && !backingFolderIDs.contains(t.id)
+                && !backingTrackIDs.contains(t.id)
+        }
         let fohOutputs = tracks.filter { $0.parent.map(fohFolderIDs.contains) ?? false }
 
         let nonFohOutputs = tracks.filter { t in
             t.output && !ancestors(of: t).contains(where: { fohFolderIDs.contains($0.id) })
         }
         let monitored = nonFohOutputs.filter { t in
-            ancestors(of: t).contains { matches($0.name, pattern: #"\bIEM\b|monitor"#) }
+            ancestors(of: t).contains { matches($0.name, pattern: rules.iemPattern) }
         }
         return TrackGroups(
             inputs: inputs,
+            backingTracks: backingTracks,
             iemOutputs: monitored.isEmpty ? nonFohOutputs : monitored,
             fohOutputs: fohOutputs
         )

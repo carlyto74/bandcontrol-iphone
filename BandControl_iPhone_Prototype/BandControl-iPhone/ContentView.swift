@@ -7,15 +7,32 @@ import AppKit
 #endif
 
 public struct ContentView: View {
+    private enum AppTab: Hashable {
+        case setlist
+        case mix
+        case backing
+        case inputs
+        case connection
+    }
+
     @ObservedObject private var store: BandControlStore
-    @State private var selectedTab = 1
+    @State private var selectedTab: AppTab = .mix
     @State private var showQRScanner = false
     @State private var showQRShare = false
+    @State private var showFolderRules = false
     @State private var showAdvancedTCP = false
     @State private var showLogs = false
 
     public init(store: BandControlStore) {
         self.store = store
+    }
+
+    private var showBackingTab: Bool {
+        !store.state.loaded || !store.backingTracks.isEmpty
+    }
+
+    private var showInputsTab: Bool {
+        !store.state.loaded || !store.inputTracks.isEmpty
     }
 
     public var body: some View {
@@ -24,13 +41,30 @@ public struct ContentView: View {
             TabView(selection: $selectedTab) {
                 setlistView
                     .tabItem { Label("Setlist", systemImage: "list.number") }
-                    .tag(0)
+                    .tag(AppTab.setlist)
                 mixView
                     .tabItem { Label("Mon retour", systemImage: "slider.horizontal.3") }
-                    .tag(1)
+                    .tag(AppTab.mix)
+                if showBackingTab {
+                    backingView
+                        .tabItem { Label("Backing tracks", systemImage: "waveform") }
+                        .tag(AppTab.backing)
+                }
+                if showInputsTab {
+                    inputsView
+                        .tabItem { Label("Inputs", systemImage: "mic.fill") }
+                        .tag(AppTab.inputs)
+                }
                 connectionView
                     .tabItem { Label("Connexion", systemImage: "dot.radiowaves.left.and.right") }
-                    .tag(2)
+                    .tag(AppTab.connection)
+            }
+        }
+        .onChange(of: store.state.tracks) { _ in
+            if selectedTab == .backing && !showBackingTab {
+                selectedTab = .mix
+            } else if selectedTab == .inputs && !showInputsTab {
+                selectedTab = .mix
             }
         }
         .preferredColorScheme(.dark)
@@ -59,7 +93,7 @@ public struct ContentView: View {
             }
             Spacer()
             Button {
-                selectedTab = 2
+                selectedTab = .connection
             } label: {
                 HStack(spacing: 6) {
                     Circle()
@@ -306,6 +340,155 @@ public struct ContentView: View {
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
     }
 
+    // MARK: - Onglet Backing tracks
+
+    private var backingView: some View {
+        let activeCount = store.backingTracks.filter { store.isBackingTrackOn($0) }.count
+        return NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    transportControls
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text("PISTES BACKING (\(activeCount)/\(store.backingTracks.count) ON)")
+                                .font(.caption.bold())
+                                .tracking(1.4)
+                                .foregroundStyle(.cyan)
+                            Spacer()
+                            Text("VOLUME (dB)")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                        if store.backingTracks.isEmpty {
+                            Text("Aucune piste trouvée dans le dossier Backing Tracks.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(store.backingTracks) { track in
+                                backingTrackRow(track)
+                            }
+                        }
+                    }
+                    .padding()
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+                }
+                .padding()
+            }
+            .navigationTitle("Backing tracks")
+        }
+    }
+
+    private func backingTrackRow(_ track: Track) -> some View {
+        let isOn = store.isBackingTrackOn(track)
+        let db = FaderLaw.gainToDB(track.volume)
+        let dbText = isOn ? "\(FaderLaw.format(db)) dB" : "OFF"
+        return VStack(spacing: 7) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(color(fromRGB: track.color))
+                    .frame(width: 8, height: 8)
+                    .opacity(isOn ? 1.0 : 0.4)
+                Text(track.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(isOn ? .primary : .secondary)
+                Spacer()
+                Text(dbText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(isOn ? .cyan : .secondary)
+                Button {
+                    store.setBackingTrackEnabled(!isOn, track: track)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isOn ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        Text(isOn ? "ON" : "OFF")
+                            .font(.caption.bold())
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .foregroundStyle(isOn ? .black : .secondary)
+                    .background(
+                        isOn ? Color.cyan : Color.white.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(FaderLaw.gainToPosition(track.volume)) },
+                    set: { store.setBackingTrackFaderPosition(Float($0), track: track) }
+                ),
+                in: 0...1
+            )
+            .disabled(!isOn)
+        }
+    }
+
+    // MARK: - Onglet Inputs (pistes du dossier REC / INPUTS)
+
+    private var inputsView: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    transportControls
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text("PISTES INPUTS (\(store.inputTracks.count))")
+                                .font(.caption.bold())
+                                .tracking(1.4)
+                                .foregroundStyle(.cyan)
+                            Spacer()
+                            Text("GAIN PISTE (dB)")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                        if store.inputTracks.isEmpty {
+                            Text("Aucune piste trouvée dans le dossier REC / INPUTS.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(store.inputTracks) { track in
+                                inputTrackRow(track)
+                            }
+                        }
+                    }
+                    .padding()
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+                }
+                .padding()
+            }
+            .navigationTitle("Inputs")
+        }
+    }
+
+    private func inputTrackRow(_ track: Track) -> some View {
+        let db = FaderLaw.gainToDB(track.volume)
+        return VStack(spacing: 7) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(color(fromRGB: track.color))
+                    .frame(width: 8, height: 8)
+                Text(track.name)
+                    .font(.body.weight(.medium))
+                Spacer()
+                Text("\(FaderLaw.format(db)) dB")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(FaderLaw.gainToPosition(track.volume)) },
+                    set: { store.setInputTrackFaderPosition(Float($0), track: track) }
+                ),
+                in: 0...1
+            )
+        }
+    }
+
     // MARK: - Onglet Connexion (BLE + QR + TCP + Logs)
 
     private var connectionView: some View {
@@ -412,6 +595,34 @@ public struct ContentView: View {
                     Text("CONNEXION BLUETOOTH LE (2e ORDINATEUR)")
                 }
                 #endif
+
+                Section {
+                    DisclosureGroup("Dossiers REAPER", isExpanded: $showFolderRules) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Dossier Inputs (par défaut : REC, INPUT, INPUTS)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("REC, INPUTS", text: $store.inputsFolderKeywords)
+                                .autocorrectionDisabled()
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Dossier Backing tracks (par défaut : Backing Tracks, BT)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Backing Tracks, BT", text: $store.backingFolderKeywords)
+                                .autocorrectionDisabled()
+                        }
+                        if !store.inputsFolderKeywords.isEmpty || !store.backingFolderKeywords.isEmpty {
+                            Button("Réinitialiser les noms par défaut") {
+                                store.inputsFolderKeywords = ""
+                                store.backingFolderKeywords = ""
+                            }
+                            .font(.caption)
+                        }
+                    }
+                } footer: {
+                    Text("Laisse vide pour reconnaître automatiquement les dossiers « REC » / « INPUTS » et « Backing Tracks » / « BT ».")
+                }
 
                 Section {
                     DisclosureGroup("Journal de diagnostic (\(store.diagnosticLogs.count))", isExpanded: $showLogs) {
