@@ -278,6 +278,7 @@ jobs:
           - Relance REAPER (l'app compagnon `BandControl.app` reste inchangée).
           EOF
           gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
             release-assets/BandControl.ipa \
             release-assets/source.json \
             release-assets/reaper_bandcontrol-macos-universal.dylib \
