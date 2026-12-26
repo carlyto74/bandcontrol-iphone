@@ -232,4 +232,74 @@ struct StateTests {
         #expect(flatLayout.sections.count == 1)
         #expect(flatLayout.sections[0].tracks.map(\.name) == ["Kick", "Vocals"])
     }
+
+    @Test("v0.4.0 protocol extensions: rec_arm, count-in, GainDelta rec_arm, bus arm propagation, and backwards compatibility")
+    func testRecArmAndCountInProtocol() throws {
+        // 1. Backwards compatibility: stock snapshot without recArm / countIn reports false capabilities
+        let stockState = BandState().applying(.state(sampleSnapshot()), nowMs: 0)
+        #expect(!stockState.supportsTrackRecArm)
+        #expect(!stockState.supportsCountIn)
+
+        // 2. Track with recArm + Transport with countIn round-trip
+        let track = Track(id: 22, number: 7, name: "Drum", volume: 1.0, parent: 20, recArm: false)
+        let decodedTrack = try Track(protobuf: track.encoded())
+        #expect(decodedTrack == track)
+        #expect(decodedTrack.recArm == false)
+
+        let transport = TransportStatus(
+            state: .stopped,
+            posMs: 12_000,
+            repeatOn: false,
+            recording: false,
+            metronome: true,
+            countInRec: true,
+            countInPlay: false
+        )
+        let decodedTransport = try TransportStatus(protobuf: transport.encoded())
+        #expect(decodedTransport == transport)
+        #expect(decodedTransport.metronome == true)
+        #expect(decodedTransport.countInRec == true)
+        #expect(decodedTransport.countInPlay == false)
+
+        // 3. ClientMessage round-trip for SetTrackRecArm & SetMetronome
+        let armMsg = ClientMessage.setTrackRecArm(track: 23, armed: true)
+        #expect(try ClientMessage(protobuf: armMsg.encoded()) == armMsg)
+
+        let metroMsg = ClientMessage.setMetronome(enabled: nil, countInRec: true, countInPlay: false)
+        #expect(try ClientMessage(protobuf: metroMsg.encoded()) == metroMsg)
+
+        // 4. Bus folder arm propagation (Drum -> Kick, Snare) + GainDelta recArm update
+        let snap = BandStateSnapshot(
+            tracks: [
+                Track(id: 1, number: 1, name: "REC", volume: 1.0, recArm: false),
+                Track(id: 20, number: 2, name: "INSTRUS", volume: 1.0, parent: 1, recArm: false),
+                Track(id: 22, number: 3, name: "Drum", volume: 1.0, parent: 20, recArm: false),
+                Track(id: 23, number: 4, name: "Kick", volume: 1.0, parent: 22, recArm: true),
+                Track(id: 24, number: 5, name: "Snare", volume: 1.0, parent: 22, recArm: false),
+                Track(id: 25, number: 6, name: "Bass", volume: 1.0, parent: 20, recArm: true),
+            ]
+        )
+        var state = BandState()
+            .applying(.state(snap), nowMs: 0)
+            .applying(.transport(transport), nowMs: 0)
+
+        #expect(state.supportsTrackRecArm)
+        #expect(state.supportsCountIn)
+        #expect(state.armedTrackCount == 2)
+
+        let drum = state.track(id: 22)!
+        #expect(state.recordTargetTracks(for: drum).map(\.id) == [23, 24])
+        #expect(state.armState(for: drum) == .partial)
+
+        let bass = state.track(id: 25)!
+        #expect(state.recordTargetTracks(for: bass).map(\.id) == [25])
+        #expect(state.armState(for: bass) == .armed)
+
+        // Apply GainDelta arming Snare -> Drum becomes fully armed
+        let delta = GainDelta(tracks: [TrackGain(track: 24, volume: 1.0, recArm: true)])
+        let decodedDelta = try GainDelta(protobuf: delta.encoded())
+        state = state.applying(.gains(decodedDelta), nowMs: 100)
+        #expect(state.armState(for: state.track(id: 22)!) == .armed)
+        #expect(state.armedTrackCount == 3)
+    }
 }

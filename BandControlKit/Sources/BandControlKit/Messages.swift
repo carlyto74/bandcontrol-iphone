@@ -213,9 +213,11 @@ public struct Track: ProtoMessage, Identifiable {
     public var receives: [Receive] = []
     /// Containing folder track.
     public var parent: UInt32?
+    /// Record-arm state; `nil` when the server does not report remote arm support.
+    public var recArm: Bool?
 
     public init(id: UInt32, number: UInt32, name: String, color: UInt32? = nil, volume: Float,
-                output: Bool = false, receives: [Receive] = [], parent: UInt32? = nil) {
+                output: Bool = false, receives: [Receive] = [], parent: UInt32? = nil, recArm: Bool? = nil) {
         self.id = id
         self.number = number
         self.name = name
@@ -224,6 +226,7 @@ public struct Track: ProtoMessage, Identifiable {
         self.output = output
         self.receives = receives
         self.parent = parent
+        self.recArm = recArm
     }
 
     public init(protobuf data: Data) throws {
@@ -237,6 +240,7 @@ public struct Track: ProtoMessage, Identifiable {
             case 6: output = value.bool
             case 7: receives.append(try Receive(protobuf: value.data))
             case 8: parent = value.uint32
+            case 9: recArm = value.bool
             default: break
             }
         }
@@ -252,6 +256,7 @@ public struct Track: ProtoMessage, Identifiable {
         w.bool(6, output)
         for r in receives { w.message(7, r.encoded()) }
         w.optUInt32(8, parent)
+        w.optBool(9, recArm)
         return w.data
     }
 }
@@ -421,12 +426,27 @@ public struct TransportStatus: ProtoMessage {
     public var posMs: UInt32 = 0
     public var repeatOn = false
     public var recording = false
+    /// Metronome / count-in states; `nil` on stock servers.
+    public var metronome: Bool?
+    public var countInRec: Bool?
+    public var countInPlay: Bool?
 
-    public init(state: PlayState, posMs: UInt32, repeatOn: Bool = false, recording: Bool = false) {
+    public init(
+        state: PlayState,
+        posMs: UInt32,
+        repeatOn: Bool = false,
+        recording: Bool = false,
+        metronome: Bool? = nil,
+        countInRec: Bool? = nil,
+        countInPlay: Bool? = nil
+    ) {
         self.state = state
         self.posMs = posMs
         self.repeatOn = repeatOn
         self.recording = recording
+        self.metronome = metronome
+        self.countInRec = countInRec
+        self.countInPlay = countInPlay
     }
 
     public init(protobuf data: Data) throws {
@@ -436,6 +456,9 @@ public struct TransportStatus: ProtoMessage {
             case 2: posMs = value.uint32
             case 3: repeatOn = value.bool
             case 4: recording = value.bool
+            case 5: metronome = value.bool
+            case 6: countInRec = value.bool
+            case 7: countInPlay = value.bool
             default: break
             }
         }
@@ -447,6 +470,9 @@ public struct TransportStatus: ProtoMessage {
         w.uint32(2, posMs)
         w.bool(3, repeatOn)
         w.bool(4, recording)
+        w.optBool(5, metronome)
+        w.optBool(6, countInRec)
+        w.optBool(7, countInPlay)
         return w.data
     }
 }
@@ -454,10 +480,12 @@ public struct TransportStatus: ProtoMessage {
 public struct TrackGain: ProtoMessage {
     public var track: UInt32 = 0
     public var volume: Float = 0
+    public var recArm: Bool?
 
-    public init(track: UInt32, volume: Float) {
+    public init(track: UInt32, volume: Float, recArm: Bool? = nil) {
         self.track = track
         self.volume = volume
+        self.recArm = recArm
     }
 
     public init(protobuf data: Data) throws {
@@ -465,6 +493,7 @@ public struct TrackGain: ProtoMessage {
             switch field {
             case 1: track = value.uint32
             case 2: volume = value.float
+            case 3: recArm = value.bool
             default: break
             }
         }
@@ -474,6 +503,7 @@ public struct TrackGain: ProtoMessage {
         var w = ProtoWriter()
         w.uint32(1, track)
         w.float(2, volume)
+        w.optBool(3, recArm)
         return w.data
     }
 }
@@ -633,6 +663,8 @@ public enum ClientMessage: ProtoMessage {
     case setRegionOrder([RegionOrder])
     /// Replaces the session's meter subscription; no tracks stops the meters.
     case subscribeMeters(subscription: UInt32, tracks: [UInt32])
+    case setTrackRecArm(track: UInt32, armed: Bool)
+    case setMetronome(enabled: Bool?, countInRec: Bool?, countInPlay: Bool?)
     case unknown
 
     public init(protobuf data: Data) throws {
@@ -685,6 +717,24 @@ public enum ClientMessage: ProtoMessage {
                     if f == 2 { tracks += try v.uint32s() }
                 }
                 self = .subscribeMeters(subscription: subscription, tracks: tracks)
+            case 7:
+                var track: UInt32 = 0
+                var armed = false
+                try ProtoReader.forEach(value.data) { f, v in
+                    if f == 1 { track = v.uint32 }
+                    if f == 2 { armed = v.bool }
+                }
+                self = .setTrackRecArm(track: track, armed: armed)
+            case 8:
+                var enabled: Bool?
+                var countInRec: Bool?
+                var countInPlay: Bool?
+                try ProtoReader.forEach(value.data) { f, v in
+                    if f == 1 { enabled = v.bool }
+                    if f == 2 { countInRec = v.bool }
+                    if f == 3 { countInPlay = v.bool }
+                }
+                self = .setMetronome(enabled: enabled, countInRec: countInRec, countInPlay: countInPlay)
             default: break
             }
         }
@@ -722,6 +772,17 @@ public enum ClientMessage: ProtoMessage {
             inner.uint32(1, subscription)
             inner.packedUInt32(2, tracks)
             w.message(6, inner.data)
+        case let .setTrackRecArm(track, armed):
+            var inner = ProtoWriter()
+            inner.uint32(1, track)
+            inner.bool(2, armed)
+            w.message(7, inner.data)
+        case let .setMetronome(enabled, countInRec, countInPlay):
+            var inner = ProtoWriter()
+            inner.optBool(1, enabled)
+            inner.optBool(2, countInRec)
+            inner.optBool(3, countInPlay)
+            w.message(8, inner.data)
         case .unknown: break
         }
         return w.data

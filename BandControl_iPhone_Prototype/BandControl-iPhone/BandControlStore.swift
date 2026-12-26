@@ -266,6 +266,30 @@ public final class BandControlStore: ObservableObject {
         state.isRecording
     }
 
+    public var supportsTrackRecArm: Bool {
+        state.supportsTrackRecArm
+    }
+
+    public var supportsCountIn: Bool {
+        state.supportsCountIn
+    }
+
+    public var countInBeforeRec: Bool {
+        state.transport.countInRec == true
+    }
+
+    public var countInBeforePlay: Bool {
+        state.transport.countInPlay == true
+    }
+
+    public var armedTrackCount: Int {
+        state.armedTrackCount
+    }
+
+    public func armState(for track: Track) -> BandState.ArmState {
+        state.armState(for: track)
+    }
+
     public var currentMix: Track? {
         if let id = selectedMixTrackID, let t = state.track(id: id), t.output {
             return t
@@ -333,6 +357,49 @@ public final class BandControlStore: ObservableObject {
         guard isRecording else { return }
         stop()
         appendLog("Enregistrement arrêté")
+    }
+
+    public func toggleTrackRecArm(_ track: Track) {
+        guard !isRecording else { return }
+        let targets = state.recordTargetTracks(for: track)
+        let shouldArm = state.armState(for: track) != .armed
+        let delta = GainDelta(
+            tracks: targets.map { TrackGain(track: $0.id, volume: $0.volume, recArm: shouldArm) }
+        )
+        state = state.applying(.gains(delta), nowMs: Self.nowMs())
+        if connectionMode != .demo {
+            for target in targets {
+                send(.setTrackRecArm(track: target.id, armed: shouldArm))
+            }
+        }
+        let actionLabel = shouldArm ? "armé" : "désarmé"
+        if targets.count > 1 {
+            appendLog("\(track.name) (\(targets.count) pistes) \(actionLabel)")
+        } else {
+            appendLog("\(track.name) \(actionLabel)")
+        }
+    }
+
+    public func setCountInBeforeRec(_ enabled: Bool) {
+        var t = state.transport
+        t.countInRec = enabled
+        t.metronome = enabled || (t.countInPlay == true)
+        state = state.applying(.transport(t), nowMs: Self.nowMs())
+        if connectionMode != .demo {
+            send(.setMetronome(enabled: nil, countInRec: enabled, countInPlay: nil))
+        }
+        appendLog("Précompte REC \(enabled ? "activé" : "désactivé")")
+    }
+
+    public func setCountInBeforePlay(_ enabled: Bool) {
+        var t = state.transport
+        t.countInPlay = enabled
+        t.metronome = enabled || (t.countInRec == true)
+        state = state.applying(.transport(t), nowMs: Self.nowMs())
+        if connectionMode != .demo {
+            send(.setMetronome(enabled: nil, countInRec: nil, countInPlay: enabled))
+        }
+        appendLog("Précompte lecture \(enabled ? "activé" : "désactivé")")
     }
 
     public func toggleRepeat() {
@@ -767,21 +834,21 @@ public final class BandControlStore: ObservableObject {
     public static func makeDemoState() -> BandState {
         let snapshot = BandStateSnapshot(
             tracks: [
-                Track(id: 1, number: 1, name: "REC", volume: 1.0),
-                Track(id: 100, number: 2, name: "VOICES", volume: 1.0, parent: 1),
-                Track(id: 6, number: 3, name: "Voix Lead", color: 0xFF006E, volume: 1.0, parent: 100),
-                Track(id: 101, number: 4, name: "Chœurs", color: 0xFF5D8F, volume: FaderLaw.dbToGain(-3.0), parent: 100),
-                Track(id: 110, number: 5, name: "INSTRUS", volume: 1.0, parent: 1),
-                Track(id: 111, number: 6, name: "Drum complete", color: 0xFF6B35, volume: 1.0, parent: 110),
-                Track(id: 2, number: 7, name: "Drum", color: 0xFF8C42, volume: 1.0, parent: 110),
-                Track(id: 112, number: 8, name: "Caisse claire", color: 0xFF8C42, volume: 1.0, parent: 2),
-                Track(id: 113, number: 9, name: "Grosse caisse", color: 0xFF8C42, volume: 1.0, parent: 2),
-                Track(id: 3, number: 10, name: "Basse", color: 0x3A86FF, volume: 1.0, parent: 110),
-                Track(id: 4, number: 11, name: "Guitare", color: 0x8338EC, volume: 1.0, parent: 110),
-                Track(id: 5, number: 12, name: "Piano", color: 0x06D6A0, volume: 1.0, parent: 110),
-                Track(id: 120, number: 13, name: "Plate", color: 0x6C757D, volume: 1.0, parent: 1),
-                Track(id: 121, number: 14, name: "Reverb", color: 0x6C757D, volume: 1.0, parent: 1),
-                Track(id: 8, number: 15, name: "Clic", color: 0xADB5BD, volume: 1.0),
+                Track(id: 1, number: 1, name: "REC", volume: 1.0, recArm: false),
+                Track(id: 100, number: 2, name: "VOICES", volume: 1.0, parent: 1, recArm: false),
+                Track(id: 6, number: 3, name: "Voix Lead", color: 0xFF006E, volume: 1.0, parent: 100, recArm: true),
+                Track(id: 101, number: 4, name: "Chœurs", color: 0xFF5D8F, volume: FaderLaw.dbToGain(-3.0), parent: 100, recArm: false),
+                Track(id: 110, number: 5, name: "INSTRUS", volume: 1.0, parent: 1, recArm: false),
+                Track(id: 111, number: 6, name: "Drum complete", color: 0xFF6B35, volume: 1.0, parent: 110, recArm: false),
+                Track(id: 2, number: 7, name: "Drum", color: 0xFF8C42, volume: 1.0, parent: 110, recArm: false),
+                Track(id: 112, number: 8, name: "Caisse claire", color: 0xFF8C42, volume: 1.0, parent: 2, recArm: true),
+                Track(id: 113, number: 9, name: "Grosse caisse", color: 0xFF8C42, volume: 1.0, parent: 2, recArm: true),
+                Track(id: 3, number: 10, name: "Basse", color: 0x3A86FF, volume: 1.0, parent: 110, recArm: true),
+                Track(id: 4, number: 11, name: "Guitare", color: 0x8338EC, volume: 1.0, parent: 110, recArm: false),
+                Track(id: 5, number: 12, name: "Piano", color: 0x06D6A0, volume: 1.0, parent: 110, recArm: false),
+                Track(id: 120, number: 13, name: "Plate", color: 0x6C757D, volume: 1.0, parent: 1, recArm: false),
+                Track(id: 121, number: 14, name: "Reverb", color: 0x6C757D, volume: 1.0, parent: 1, recArm: false),
+                Track(id: 8, number: 15, name: "Clic", color: 0xADB5BD, volume: 1.0, recArm: false),
                 Track(id: 10, number: 16, name: "Backing Tracks", volume: 1.0),
                 Track(id: 11, number: 17, name: "BT Batterie", color: 0xFF6B35, volume: 0.0, parent: 10),
                 Track(id: 12, number: 18, name: "BT Basse", color: 0x3A86FF, volume: 0.0, parent: 10),
@@ -847,6 +914,17 @@ public final class BandControlStore: ObservableObject {
         )
         return BandState()
             .applying(.state(snapshot), nowMs: 0)
-            .applying(.transport(TransportStatus(state: .stopped, posMs: 0)), nowMs: 0)
+            .applying(
+                .transport(
+                    TransportStatus(
+                        state: .stopped,
+                        posMs: 0,
+                        metronome: true,
+                        countInRec: true,
+                        countInPlay: false
+                    )
+                ),
+                nowMs: 0
+            )
     }
 }

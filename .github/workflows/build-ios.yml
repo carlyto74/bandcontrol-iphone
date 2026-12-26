@@ -1,4 +1,4 @@
-name: Build BandControl iOS (SideStore IPA)
+name: Build BandControl iOS & REAPER Extension
 
 on:
   push:
@@ -7,29 +7,98 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Numéro de version (ex: 0.1.0)'
+        description: 'Numéro de version (ex: 0.4.0)'
         required: false
-        default: '0.1.0'
+        default: '0.4.0'
       publish_release:
-        description: 'Publier une GitHub Release (+ source.json pour SideStore)'
+        description: 'Publier une GitHub Release (+ source.json SideStore + .dylib REAPER)'
         type: boolean
         default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  build-ipa:
-    name: Build & Package BandControl.ipa
+  test:
+    name: Unit Tests (Swift + Rust)
     runs-on: macos-15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run BandControlKit unit tests (official vectors + state)
+      - name: Run BandControlKit unit tests (Swift)
         working-directory: BandControlKit
         run: swift test
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: reaper-extension
+
+      - name: Run reaper-extension unit tests (Rust)
+        working-directory: reaper-extension
+        run: cargo test --workspace
+
+  build-reaper-extension:
+    name: Build REAPER Extension (macOS Universal)
+    needs: [ test ]
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: reaper-extension
+
+      - name: Build universal macOS .dylib
+        working-directory: reaper-extension
+        run: |
+          set -euo pipefail
+          cargo build --release -p reaper-bandcontrol --lib --target aarch64-apple-darwin
+          cargo build --release -p reaper-bandcontrol --lib --target x86_64-apple-darwin
+          mkdir -p ../dist-reaper
+          lipo -create \
+            target/aarch64-apple-darwin/release/libreaper_bandcontrol.dylib \
+            target/x86_64-apple-darwin/release/libreaper_bandcontrol.dylib \
+            -output ../dist-reaper/reaper_bandcontrol-macos-universal.dylib
+          ls -lh ../dist-reaper/reaper_bandcontrol-macos-universal.dylib
+          lipo -info ../dist-reaper/reaper_bandcontrol-macos-universal.dylib
+
+      - name: Upload REAPER extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reaper-bandcontrol-macos
+          path: dist-reaper/reaper_bandcontrol-macos-universal.dylib
+
+  build-ipa:
+    name: Build & Package BandControl.ipa
+    needs: [ test ]
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -41,7 +110,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
             TAG="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.version || '0.1.0' }}"
+            VERSION="${{ inputs.version || '0.4.0' }}"
             TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -132,8 +201,8 @@ jobs:
                       "name": "BandControl",
                       "bundleIdentifier": "com.bandcontrol.iphone",
                       "developerName": owner,
-                      "subtitle": "Setlist & retour IEM REAPER",
-                      "localizedDescription": "Pilote REAPER en Bluetooth LE depuis ton iPhone : lecture/setlist, sélection du morceau et mix personnel intra-auriculaire (IEM). Compatible avec l'extension reaper-bandcontrol.",
+                      "subtitle": "Setlist, retour IEM & REC REAPER",
+                      "localizedDescription": "Pilote REAPER en Bluetooth LE depuis ton iPhone : setlist, mix IEM, backing tracks, armement des pistes et précompte.",
                       "iconURL": icon_url,
                       "tintColor": "#00C8F0",
                       "category": "utilities",
@@ -142,7 +211,7 @@ jobs:
                               "version": version,
                               "buildVersion": build_version,
                               "date": today,
-                              "localizedDescription": f"Build {tag} — Bluetooth LE, scanner QR code, setlist et mix IEM.",
+                              "localizedDescription": f"Build {tag} — Setlist, mix IEM, backing tracks, armement des pistes et précompte 1-2-3-4.",
                               "downloadURL": download_url,
                               "size": ipa_size,
                               "minOSVersion": "16.0"
@@ -168,20 +237,50 @@ jobs:
       - name: Upload BandControl.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BandControl-iOS-${{ steps.ver.outputs.version }}
+          name: BandControl-iOS
           path: |
             dist/BandControl.ipa
             dist/source.json
 
-      - name: Publish GitHub Release (for SideStore 1-click updates)
-        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-ipa, build-reaper-extension ]
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download iOS IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: BandControl-iOS
+          path: release-assets
+
+      - name: Download REAPER extension artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: reaper-bandcontrol-macos
+          path: release-assets
+
+      - name: Publish GitHub Release (SideStore + REAPER macOS)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-ipa.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
+          cat <<'EOF' > release-notes.md
+          ### iPhone (SideStore / AltStore)
+          - Télécharge `BandControl.ipa` ci-dessous ou mets à jour en 1 clic via la source SideStore :
+            `https://github.com/${{ github.repository }}/releases/latest/download/source.json`
+
+          ### Extension REAPER macOS (armement des pistes + précompte 1-2-3-4)
+          - Télécharge `reaper_bandcontrol-macos-universal.dylib` et copie-le dans :
+            `~/Library/Application Support/REAPER/UserPlugins/reaper_bandcontrol.dylib`
+          - Si macOS bloque le fichier non signé : `xattr -d com.apple.quarantine "$HOME/Library/Application Support/REAPER/UserPlugins/reaper_bandcontrol.dylib"`
+          - Relance REAPER (l'app compagnon `BandControl.app` reste inchangée).
+          EOF
           gh release create "$TAG" \
-            dist/BandControl.ipa \
-            dist/source.json \
+            release-assets/BandControl.ipa \
+            release-assets/source.json \
+            release-assets/reaper_bandcontrol-macos-universal.dylib \
             --title "BandControl iPhone ${TAG}" \
-            --notes "Build iOS non signé prêt pour **SideStore** / **AltStore Classic**.\n\n- Télécharge \`BandControl.ipa\` ci-dessous pour l'importer directement dans SideStore.\n- Ou ajoute la source permanente dans SideStore : \`https://github.com/${{ github.repository }}/releases/latest/download/source.json\`" \
+            --notes-file release-notes.md \
             --latest

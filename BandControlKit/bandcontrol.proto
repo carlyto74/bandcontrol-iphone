@@ -113,6 +113,8 @@ message Track {
   repeated Receive receives = 7;
   // The folder track containing this track, absent at the top level.
   optional uint32 parent = 8;
+  // Record-arm state (absent on stock servers without remote arm support).
+  optional bool rec_arm = 9;
 }
 
 message Receive {
@@ -154,6 +156,10 @@ message Transport {
   uint32 pos_ms = 2;
   bool repeat = 3;
   bool recording = 4;
+  // Metronome & count-in flags (absent on stock servers).
+  optional bool metronome = 5;
+  optional bool count_in_rec = 6;
+  optional bool count_in_play = 7;
 }
 
 // Only the gains that changed since the previous update.
@@ -174,6 +180,8 @@ message Meters {
 message TrackGain {
   uint32 track = 1;
   float volume = 2;
+  // Present when the server reports record-arm state.
+  optional bool rec_arm = 3;
 }
 
 message ReceiveGain {
@@ -195,6 +203,8 @@ message ClientMessage {
     SetReceive set_receive = 4;
     SetRegionOrder set_region_order = 5;
     SubscribeMeters subscribe_meters = 6;
+    SetTrackRecArm set_track_rec_arm = 7;
+    SetMetronome set_metronome = 8;
   }
 }
 
@@ -235,4 +245,15 @@ message SetRegionOrder {
 message SubscribeMeters {
   uint32 subscription = 1;
   repeated uint32 tracks = 2;
+}
+
+message SetTrackRecArm {
+  uint32 track = 1;
+  bool armed = 2;
+}
+
+message SetMetronome {
+  optional bool enabled = 1;
+  optional bool count_in_rec = 2;
+  optional bool count_in_play = 3;
 }

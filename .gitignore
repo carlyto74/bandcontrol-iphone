@@ -4,6 +4,8 @@ BandControlKit/.build/
 BandControlKit/.swiftpm/
 build/
 dist/
+dist-reaper/
+reaper-extension/target/
 ios/BandControl.xcodeproj/
 *.ipa
 *.xcarchive

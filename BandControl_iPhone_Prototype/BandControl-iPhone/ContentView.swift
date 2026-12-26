@@ -419,6 +419,17 @@ public struct ContentView: View {
                 VStack(spacing: 18) {
                     transportControls
 
+                    if store.supportsCountIn {
+                        countInToggleCard(
+                            title: "Précompte avant lecture (1-2-3-4)",
+                            subtitle: "Suit tempo & signature · clic coupé ensuite",
+                            isOn: Binding(
+                                get: { store.countInBeforePlay },
+                                set: { store.setCountInBeforePlay($0) }
+                            )
+                        )
+                    }
+
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
                             Text("PISTES BACKING (\(activeCount)/\(store.backingTracks.count) ON)")
@@ -562,16 +573,36 @@ public struct ContentView: View {
 
     private var recordingControlCard: some View {
         let recording = store.isRecording
-        return VStack(spacing: 8) {
+        let armedCount = store.armedTrackCount
+        let subtitle: String = {
+            if recording {
+                return "Maintenir 0,7 s pour arrêter la prise"
+            }
+            if store.supportsTrackRecArm {
+                if armedCount == 0 {
+                    return "Maintenir 0,7 s · Aucune piste armée"
+                }
+                let plural = armedCount > 1 ? "s" : ""
+                return "Maintenir 0,7 s · \(armedCount) piste\(plural) armée\(plural)"
+            }
+            return "Maintenir 0,7 s · pistes armées dans REAPER"
+        }()
+
+        return VStack(spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: recording ? "stop.circle.fill" : "record.circle")
                     .font(.title2.bold())
                 VStack(alignment: .leading, spacing: 2) {
                     Text(recording ? "ARRÊTER L'ENREGISTREMENT" : "ENREGISTRER (REC)")
                         .font(.subheadline.bold())
-                    Text(recording ? "Maintenir 0,7 s pour arrêter la prise" : "Maintenir 0,7 s · pistes armées dans REAPER")
+                    Text(subtitle)
                         .font(.caption2)
-                        .opacity(0.85)
+                        .foregroundStyle(
+                            !recording && store.supportsTrackRecArm && armedCount == 0
+                                ? Color.orange
+                                : (recording ? Color.white : Color.red)
+                        )
+                        .opacity(0.9)
                 }
                 Spacer()
             }
@@ -601,11 +632,43 @@ public struct ContentView: View {
             } onPressingChanged: { pressing in
                 isPressingRecButton = pressing
             }
+
+            if store.supportsCountIn {
+                countInToggleCard(
+                    title: "Précompte avant REC (1-2-3-4)",
+                    subtitle: "Suit tempo & signature · clic coupé ensuite",
+                    isOn: Binding(
+                        get: { store.countInBeforeRec },
+                        set: { store.setCountInBeforeRec($0) }
+                    )
+                )
+            }
         }
+    }
+
+    private func countInToggleCard(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 10) {
+                Image(systemName: "metronome.fill")
+                    .foregroundStyle(isOn.wrappedValue ? .cyan : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(store.isRecording)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func inputTrackRow(_ track: Track, groupName: String?) -> some View {
         let db = FaderLaw.gainToDB(track.volume)
+        let armState = store.armState(for: track)
         return VStack(spacing: 7) {
             HStack(spacing: 8) {
                 Circle()
@@ -617,6 +680,29 @@ public struct ContentView: View {
                 Text("\(FaderLaw.format(db)) dB")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                if store.supportsTrackRecArm {
+                    Button {
+                        store.toggleTrackRecArm(track)
+                    } label: {
+                        Text("R")
+                            .font(.caption.bold())
+                            .frame(width: 34, height: 30)
+                            .foregroundStyle(armState == .armed ? .white : (armState == .partial ? .orange : .secondary))
+                            .background(
+                                armState == .armed
+                                    ? Color.red
+                                    : (armState == .partial ? Color.orange.opacity(0.22) : Color.white.opacity(0.08)),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(armState == .partial ? Color.orange.opacity(0.8) : Color.clear, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isRecording)
+                    .opacity(store.isRecording ? 0.45 : 1.0)
+                }
             }
             Slider(
                 value: Binding(

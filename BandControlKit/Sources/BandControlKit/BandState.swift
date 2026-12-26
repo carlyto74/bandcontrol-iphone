@@ -228,6 +228,62 @@ public struct BandState: Equatable, Sendable {
         transport.recording
     }
 
+    /// True when the connected server reports per-track record-arm state.
+    public var supportsTrackRecArm: Bool {
+        tracks.contains { $0.recArm != nil }
+    }
+
+    /// True when the connected server reports metronome / count-in state.
+    public var supportsCountIn: Bool {
+        transport.countInRec != nil || transport.countInPlay != nil
+    }
+
+    /// Record-arm state of a track or bus folder.
+    public enum ArmState: Equatable, Sendable {
+        case disarmed
+        case partial
+        case armed
+    }
+
+    /// Returns the recordable target tracks for `track`: if `track` is a folder containing
+    /// child tracks (e.g. a `Drum` bus), returns all leaf descendant tracks; otherwise returns `[track]`.
+    public func recordTargetTracks(for track: Track) -> [Track] {
+        let childrenByParent = Dictionary(grouping: tracks.compactMap { t -> (UInt32, Track)? in
+            guard let p = t.parent else { return nil }
+            return (p, t)
+        }, by: \.0).mapValues { $0.map(\.1) }
+
+        guard let direct = childrenByParent[track.id], !direct.isEmpty else {
+            return [track]
+        }
+        var leaves: [Track] = []
+        var stack = direct.reversed().map { $0 }
+        var visited: Set<UInt32> = [track.id]
+        while let current = stack.popLast() {
+            guard visited.insert(current.id).inserted else { continue }
+            if let sub = childrenByParent[current.id], !sub.isEmpty {
+                stack.append(contentsOf: sub.reversed())
+            } else {
+                leaves.append(current)
+            }
+        }
+        return leaves.isEmpty ? [track] : leaves
+    }
+
+    /// Aggregate record-arm state of a track or bus folder.
+    public func armState(for track: Track) -> ArmState {
+        let targets = recordTargetTracks(for: track)
+        let armedCount = targets.filter { $0.recArm == true }.count
+        if armedCount == 0 { return .disarmed }
+        if armedCount == targets.count { return .armed }
+        return .partial
+    }
+
+    /// Total number of armed tracks across the project.
+    public var armedTrackCount: Int {
+        tracks.filter { $0.recArm == true }.count
+    }
+
     /// Extrapolated playhead position (ms) between 1 Hz server updates.
     public func positionMs(nowMs: Int64) -> Int64 {
         let base = Int64(transport.posMs)
@@ -268,17 +324,22 @@ public struct BandState: Equatable, Sendable {
 
     private func applyingGains(_ g: GainDelta) -> BandState {
         if g.tracks.isEmpty && g.receives.isEmpty { return self }
-        var trackVolumes: [UInt32: Float] = [:]
-        for tg in g.tracks { trackVolumes[tg.track] = tg.volume }
+        var trackChanges: [UInt32: TrackGain] = [:]
+        for tg in g.tracks { trackChanges[tg.track] = tg }
         let rcvByTrack = Dictionary(grouping: g.receives, by: \.track)
 
         var next = self
         next.tracks = tracks.map { t in
-            let vol = trackVolumes[t.id]
+            let tc = trackChanges[t.id]
             let rcvChanges = rcvByTrack[t.id]
-            if vol == nil && rcvChanges == nil { return t }
+            if tc == nil && rcvChanges == nil { return t }
             var copy = t
-            if let vol { copy.volume = vol }
+            if let tc {
+                copy.volume = tc.volume
+                if let recArm = tc.recArm {
+                    copy.recArm = recArm
+                }
+            }
             if let rcvChanges {
                 copy.receives = t.receives.enumerated().map { idx, r in
                     if let last = rcvChanges.last(where: { $0.index == UInt32(idx) }) {
