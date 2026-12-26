@@ -182,4 +182,54 @@ struct StateTests {
         let customRules = FolderRules(inputsPattern: customPattern)
         #expect(state.groups(rules: customRules).inputs.isEmpty)
     }
+
+    @Test("Grouped Inputs layout: subfolders, Drum bus without grandchildren, FX exclusions, root opt-in and flat fallback")
+    func testInputLayoutGroupedAndFlat() {
+        let groupedSnap = BandStateSnapshot(
+            tracks: [
+                Track(id: 1, number: 1, name: "REC", volume: 1.0),
+                Track(id: 10, number: 2, name: "VOICES", volume: 1.0, parent: 1),
+                Track(id: 11, number: 3, name: "Lead Vocal", volume: 1.0, parent: 10),
+                Track(id: 12, number: 4, name: "Back Vocal", volume: 1.0, parent: 10),
+                Track(id: 20, number: 5, name: "INSTRUS", volume: 1.0, parent: 1),
+                Track(id: 21, number: 6, name: "Drum complete", volume: 1.0, parent: 20),
+                Track(id: 22, number: 7, name: "Drum", volume: 1.0, parent: 20),
+                Track(id: 23, number: 8, name: "Caisse claire", volume: 1.0, parent: 22),
+                Track(id: 24, number: 9, name: "Grosse caisse", volume: 1.0, parent: 22),
+                Track(id: 25, number: 10, name: "Bass", volume: 1.0, parent: 20),
+                Track(id: 26, number: 11, name: "Parallel Comp", volume: 1.0, parent: 20),
+                Track(id: 30, number: 12, name: "Plate", volume: 1.0, parent: 1),
+                Track(id: 31, number: 13, name: "Reverb", volume: 1.0, parent: 1),
+            ]
+        )
+
+        var state = BandState().applying(.state(groupedSnap), nowMs: 0)
+        let defaultLayout = state.inputLayout()
+        #expect(defaultLayout.hasSubfolders)
+        #expect(defaultLayout.groupCandidates.map(\.name) == ["VOICES", "INSTRUS"])
+        #expect(defaultLayout.rootLeafCandidates.map(\.name) == ["Plate", "Reverb"])
+        #expect(defaultLayout.sections.map(\.title) == ["VOICES", "INSTRUS"])
+        #expect(defaultLayout.sections[0].tracks.map(\.name) == ["Lead Vocal", "Back Vocal"])
+        // Drum appears, its children (Caisse claire, Grosse caisse) do NOT, and Parallel Comp is excluded by keyword
+        #expect(defaultLayout.sections[1].tracks.map(\.name) == ["Drum complete", "Drum", "Bass"])
+
+        // Uncheck VOICES, manually hide INSTRUS/Bass, and opt-in root track Plate
+        let customDisplay = InputDisplayRules(
+            hiddenGroups: ["VOICES"],
+            includedRootTracks: ["Plate"],
+            excludedKeywords: InputDisplayRules.defaultExcludedKeywords,
+            hiddenTracks: [InputDisplayRules.trackKey(groupName: "INSTRUS", trackName: "Bass")]
+        )
+        let customLayout = state.inputLayout(display: customDisplay)
+        #expect(customLayout.sections.map(\.title) == ["INSTRUS", "Autres (racine)"])
+        #expect(customLayout.sections[0].tracks.map(\.name) == ["Drum complete", "Drum"])
+        #expect(customLayout.sections[1].tracks.map(\.name) == ["Plate"])
+
+        // Flat layout compatibility (classic INPUTS with no subfolders)
+        state = BandState().applying(.state(sampleSnapshot()), nowMs: 0)
+        let flatLayout = state.inputLayout()
+        #expect(!flatLayout.hasSubfolders)
+        #expect(flatLayout.sections.count == 1)
+        #expect(flatLayout.sections[0].tracks.map(\.name) == ["Kick", "Vocals"])
+    }
 }

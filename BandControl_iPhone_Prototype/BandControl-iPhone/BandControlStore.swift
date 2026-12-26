@@ -62,6 +62,9 @@ public final class BandControlStore: ObservableObject {
     @Published public var backingFolderKeywords: String {
         didSet { UserDefaults.standard.set(backingFolderKeywords, forKey: Keys.backingFolderKeywords) }
     }
+    @Published public var inputDisplayRules: InputDisplayRules {
+        didSet { saveInputDisplayRules() }
+    }
     @Published public private(set) var diagnosticLogs: [String] = []
 
     private enum Keys {
@@ -73,6 +76,7 @@ public final class BandControlStore: ObservableObject {
         static let preferredMixName = "BandControl.preferredMixName"
         static let inputsFolderKeywords = "BandControl.inputsFolderKeywords"
         static let backingFolderKeywords = "BandControl.backingFolderKeywords"
+        static let inputDisplayRules = "BandControl.inputDisplayRules"
         static let rememberedBackingGains = "BandControl.rememberedBackingGains"
     }
 
@@ -97,6 +101,12 @@ public final class BandControlStore: ObservableObject {
         self.pairedServerName = UserDefaults.standard.string(forKey: Keys.serverName) ?? "REAPER"
         self.inputsFolderKeywords = UserDefaults.standard.string(forKey: Keys.inputsFolderKeywords) ?? ""
         self.backingFolderKeywords = UserDefaults.standard.string(forKey: Keys.backingFolderKeywords) ?? ""
+        if let rawRules = UserDefaults.standard.data(forKey: Keys.inputDisplayRules),
+           let decoded = try? JSONDecoder().decode(InputDisplayRules.self, from: rawRules) {
+            self.inputDisplayRules = decoded
+        } else {
+            self.inputDisplayRules = .default
+        }
         if let savedGains = UserDefaults.standard.dictionary(forKey: Keys.rememberedBackingGains) as? [String: Double] {
             self.rememberedBackingGains = savedGains.mapValues { Float($0) }
         }
@@ -236,7 +246,24 @@ public final class BandControlStore: ObservableObject {
     }
 
     public var inputTracks: [Track] {
-        state.groups(rules: folderRules).inputs
+        inputLayout.displayedTracks
+    }
+
+    public var inputLayout: InputLayout {
+        state.inputLayout(rules: folderRules, display: inputDisplayRules)
+    }
+
+    public var inputSections: [InputSection] {
+        inputLayout.sections
+    }
+
+    /// Vrai dès qu'un dossier `REC` / `INPUTS` contenant au moins une piste existe (garde l'onglet accessible même si tout est masqué).
+    public var hasRawInputs: Bool {
+        !state.groups(rules: folderRules).inputs.isEmpty
+    }
+
+    public var isRecording: Bool {
+        state.isRecording
     }
 
     public var currentMix: Track? {
@@ -267,6 +294,7 @@ public final class BandControlStore: ObservableObject {
     // MARK: - Actions de transport & setlist
 
     public func togglePlayback() {
+        guard !isRecording else { return }
         let action: TransportAction = state.isPlaying ? .pause : .play
         if connectionMode == .demo {
             var t = state.transport
@@ -281,10 +309,30 @@ public final class BandControlStore: ObservableObject {
         if connectionMode == .demo {
             var t = state.transport
             t.state = .stopped
+            t.recording = false
             state = state.applying(.transport(t), nowMs: Self.nowMs())
         } else {
             send(.transport(.stop))
         }
+    }
+
+    public func startRecording() {
+        guard !isRecording else { return }
+        if connectionMode == .demo {
+            var t = state.transport
+            t.state = .playing
+            t.recording = true
+            state = state.applying(.transport(t), nowMs: Self.nowMs())
+        } else {
+            send(.transport(.record))
+        }
+        appendLog("Enregistrement démarré")
+    }
+
+    public func stopRecording() {
+        guard isRecording else { return }
+        stop()
+        appendLog("Enregistrement arrêté")
     }
 
     public func toggleRepeat() {
@@ -298,6 +346,7 @@ public final class BandControlStore: ObservableObject {
     }
 
     public func selectRegion(_ region: Region, marker: Marker? = nil) {
+        guard !isRecording else { return }
         if connectionMode == .demo {
             var t = state.transport
             t.posMs = marker?.posMs ?? region.startMs
@@ -308,6 +357,7 @@ public final class BandControlStore: ObservableObject {
     }
 
     public func stepPrevious() {
+        guard !isRecording else { return }
         let pos = Int64(state.transport.posMs)
         let grace = state.isPlaying ? BandState.previousGraceMs : 100
         if let target = state.previousTarget(posMs: pos, graceMs: grace, view: regionView) {
@@ -316,6 +366,7 @@ public final class BandControlStore: ObservableObject {
     }
 
     public func stepNext() {
+        guard !isRecording else { return }
         let pos = Int64(state.transport.posMs)
         if let target = state.nextTarget(posMs: pos, view: regionView) {
             selectRegion(target.region, marker: target.marker)
@@ -390,6 +441,57 @@ public final class BandControlStore: ObservableObject {
     /// Ajuste le fader de gain d'une piste Input (`REC` / `INPUTS`, `0.0...1.0` selon `FaderLaw`).
     public func setInputTrackFaderPosition(_ position: Float, track: Track) {
         setTrackGain(FaderLaw.positionToGain(position), trackID: track.id)
+    }
+
+    // MARK: - Réglages d'affichage de l'onglet Inputs
+
+    public func isInputGroupEnabled(_ folderName: String) -> Bool {
+        !inputDisplayRules.hiddenGroups.contains { $0.caseInsensitiveCompare(folderName) == .orderedSame }
+    }
+
+    public func setInputGroupEnabled(_ enabled: Bool, folderName: String) {
+        var next = inputDisplayRules
+        next.hiddenGroups = next.hiddenGroups.filter { $0.caseInsensitiveCompare(folderName) != .orderedSame }
+        if !enabled {
+            next.hiddenGroups.insert(folderName)
+        }
+        inputDisplayRules = next
+    }
+
+    public func isRootInputTrackIncluded(_ trackName: String) -> Bool {
+        inputDisplayRules.includedRootTracks.contains { $0.caseInsensitiveCompare(trackName) == .orderedSame }
+    }
+
+    public func setRootInputTrackIncluded(_ included: Bool, trackName: String) {
+        var next = inputDisplayRules
+        next.includedRootTracks = next.includedRootTracks.filter { $0.caseInsensitiveCompare(trackName) != .orderedSame }
+        if included {
+            next.includedRootTracks.insert(trackName)
+        }
+        inputDisplayRules = next
+    }
+
+    public func hideInputTrack(_ track: Track, groupName: String?) {
+        let key = InputDisplayRules.trackKey(groupName: groupName, trackName: track.name)
+        var next = inputDisplayRules
+        next.hiddenTracks.insert(key)
+        inputDisplayRules = next
+    }
+
+    public func unhideInputTrack(key: String) {
+        var next = inputDisplayRules
+        next.hiddenTracks.remove(key)
+        inputDisplayRules = next
+    }
+
+    public func resetInputDisplayRules() {
+        inputDisplayRules = .default
+    }
+
+    private func saveInputDisplayRules() {
+        if let encoded = try? JSONEncoder().encode(inputDisplayRules) {
+            UserDefaults.standard.set(encoded, forKey: Keys.inputDisplayRules)
+        }
     }
 
     private func setTrackGain(_ gain: Float, trackID: UInt32) {
@@ -666,19 +768,27 @@ public final class BandControlStore: ObservableObject {
         let snapshot = BandStateSnapshot(
             tracks: [
                 Track(id: 1, number: 1, name: "REC", volume: 1.0),
-                Track(id: 2, number: 2, name: "Batterie", color: 0xFF6B35, volume: 1.0, parent: 1),
-                Track(id: 3, number: 3, name: "Basse", color: 0x3A86FF, volume: 1.0, parent: 1),
-                Track(id: 4, number: 4, name: "Guitare", color: 0x8338EC, volume: 1.0, parent: 1),
-                Track(id: 5, number: 5, name: "Piano", color: 0x06D6A0, volume: 1.0, parent: 1),
-                Track(id: 6, number: 6, name: "Voix Lead", color: 0xFF006E, volume: 1.0, parent: 1),
-                Track(id: 8, number: 7, name: "Clic", color: 0xADB5BD, volume: 1.0),
-                Track(id: 10, number: 8, name: "Backing Tracks", volume: 1.0),
-                Track(id: 11, number: 9, name: "BT Batterie", color: 0xFF6B35, volume: 0.0, parent: 10),
-                Track(id: 12, number: 10, name: "BT Basse", color: 0x3A86FF, volume: 0.0, parent: 10),
-                Track(id: 13, number: 11, name: "BT Guitare", color: 0x8338EC, volume: 0.0, parent: 10),
-                Track(id: 14, number: 12, name: "BT Piano", color: 0x06D6A0, volume: FaderLaw.dbToGain(-2.0), parent: 10),
-                Track(id: 15, number: 13, name: "BT Voix", color: 0xFF006E, volume: 0.0, parent: 10),
-                Track(id: 20, number: 14, name: "IEM OUT", volume: 1.0),
+                Track(id: 100, number: 2, name: "VOICES", volume: 1.0, parent: 1),
+                Track(id: 6, number: 3, name: "Voix Lead", color: 0xFF006E, volume: 1.0, parent: 100),
+                Track(id: 101, number: 4, name: "Chœurs", color: 0xFF5D8F, volume: FaderLaw.dbToGain(-3.0), parent: 100),
+                Track(id: 110, number: 5, name: "INSTRUS", volume: 1.0, parent: 1),
+                Track(id: 111, number: 6, name: "Drum complete", color: 0xFF6B35, volume: 1.0, parent: 110),
+                Track(id: 2, number: 7, name: "Drum", color: 0xFF8C42, volume: 1.0, parent: 110),
+                Track(id: 112, number: 8, name: "Caisse claire", color: 0xFF8C42, volume: 1.0, parent: 2),
+                Track(id: 113, number: 9, name: "Grosse caisse", color: 0xFF8C42, volume: 1.0, parent: 2),
+                Track(id: 3, number: 10, name: "Basse", color: 0x3A86FF, volume: 1.0, parent: 110),
+                Track(id: 4, number: 11, name: "Guitare", color: 0x8338EC, volume: 1.0, parent: 110),
+                Track(id: 5, number: 12, name: "Piano", color: 0x06D6A0, volume: 1.0, parent: 110),
+                Track(id: 120, number: 13, name: "Plate", color: 0x6C757D, volume: 1.0, parent: 1),
+                Track(id: 121, number: 14, name: "Reverb", color: 0x6C757D, volume: 1.0, parent: 1),
+                Track(id: 8, number: 15, name: "Clic", color: 0xADB5BD, volume: 1.0),
+                Track(id: 10, number: 16, name: "Backing Tracks", volume: 1.0),
+                Track(id: 11, number: 17, name: "BT Batterie", color: 0xFF6B35, volume: 0.0, parent: 10),
+                Track(id: 12, number: 18, name: "BT Basse", color: 0x3A86FF, volume: 0.0, parent: 10),
+                Track(id: 13, number: 19, name: "BT Guitare", color: 0x8338EC, volume: 0.0, parent: 10),
+                Track(id: 14, number: 20, name: "BT Piano", color: 0x06D6A0, volume: FaderLaw.dbToGain(-2.0), parent: 10),
+                Track(id: 15, number: 21, name: "BT Voix", color: 0xFF006E, volume: 0.0, parent: 10),
+                Track(id: 20, number: 22, name: "IEM OUT", volume: 1.0),
                 Track(
                     id: 21,
                     number: 15,

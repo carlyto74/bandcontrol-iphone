@@ -19,9 +19,12 @@ public struct ContentView: View {
     @State private var selectedTab: AppTab = .mix
     @State private var showQRScanner = false
     @State private var showQRShare = false
+    @State private var showInputsDisplay = false
     @State private var showFolderRules = false
     @State private var showAdvancedTCP = false
     @State private var showLogs = false
+    @State private var isPressingRecButton = false
+    @State private var isPressingStopRec = false
 
     public init(store: BandControlStore) {
         self.store = store
@@ -32,7 +35,7 @@ public struct ContentView: View {
     }
 
     private var showInputsTab: Bool {
-        !store.state.loaded || !store.inputTracks.isEmpty
+        !store.state.loaded || store.hasRawInputs
     }
 
     public var body: some View {
@@ -81,6 +84,9 @@ public struct ContentView: View {
                 QRShareView(urlString: shareURL, serverName: store.pairedServerName)
             }
         }
+        .sheet(isPresented: $showInputsDisplay) {
+            inputsDisplaySheet
+        }
     }
 
     private var header: some View {
@@ -92,6 +98,24 @@ public struct ContentView: View {
                     .lineLimit(1)
             }
             Spacer()
+            if store.isRecording {
+                Button {
+                    selectedTab = .inputs
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 7, height: 7)
+                        Text("REC")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.red, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             Button {
                 selectedTab = .connection
             } label: {
@@ -128,6 +152,17 @@ public struct ContentView: View {
     private var setlistView: some View {
         NavigationStack {
             List {
+                if store.isRecording {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "record.circle.fill")
+                                .foregroundStyle(.red)
+                            Text("Enregistrement en cours — changement de morceau bloqué.")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
                 if store.state.hasSetlist() {
                     Section {
                         Picker("Affichage", selection: $store.regionView) {
@@ -167,6 +202,8 @@ public struct ContentView: View {
                                 }
                             }
                         }
+                        .disabled(store.isRecording)
+                        .opacity(store.isRecording ? 0.55 : 1.0)
                     }
                 }
                 Section {
@@ -299,29 +336,62 @@ public struct ContentView: View {
                     .frame(width: 40, height: 50)
                     .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             }
-            Button { store.stop() } label: {
-                Image(systemName: "stop.fill")
-                    .font(.title3)
-                    .frame(width: 48, height: 50)
-                    .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            .disabled(store.isRecording)
+            .opacity(store.isRecording ? 0.35 : 1.0)
+
+            if store.isRecording {
+                VStack(spacing: 2) {
+                    Image(systemName: "stop.fill")
+                        .font(.body)
+                    Text("MAINT.")
+                        .font(.system(size: 8, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .frame(width: 48, height: 50)
+                .background(
+                    isPressingStopRec ? Color.red : Color.red.opacity(0.75),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .scaleEffect(isPressingStopRec ? 0.94 : 1.0)
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+                .onLongPressGesture(minimumDuration: 0.7, maximumDistance: 24) {
+                    triggerHaptic()
+                    store.stopRecording()
+                } onPressingChanged: { pressing in
+                    isPressingStopRec = pressing
+                }
+            } else {
+                Button { store.stop() } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.title3)
+                        .frame(width: 48, height: 50)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                }
             }
+
             Button { store.togglePlayback() } label: {
-                Image(systemName: store.state.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: store.isRecording ? "record.circle.fill" : (store.state.isPlaying ? "pause.fill" : "play.fill"))
                     .font(.title2.bold())
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
-                    .background(Color.cyan, in: RoundedRectangle(cornerRadius: 12))
-                    .foregroundStyle(.black)
+                    .background(store.isRecording ? Color.red.opacity(0.28) : Color.cyan, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(store.isRecording ? .red : .black)
             }
+            .disabled(store.isRecording)
+
             Button { store.stepNext() } label: {
                 Image(systemName: "forward.end.fill")
                     .font(.body)
                     .frame(width: 40, height: 50)
                     .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             }
+            .disabled(store.isRecording)
+            .opacity(store.isRecording ? 0.35 : 1.0)
+
             VStack(alignment: .leading, spacing: 3) {
-                Text(playStateLabel(store.state.transport.state))
+                Text(store.isRecording ? "● REC" : playStateLabel(store.state.transport.state))
                     .font(.caption.bold())
+                    .foregroundStyle(store.isRecording ? .red : .primary)
                 Text(store.activeRegion?.name ?? "Aucun morceau")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -426,46 +496,115 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - Onglet Inputs (pistes du dossier REC / INPUTS)
+    // MARK: - Onglet Inputs (groupes REC / INPUTS, filtrage & enregistrement)
 
     private var inputsView: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
                     transportControls
+                    recordingControlCard
 
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Text("PISTES INPUTS (\(store.inputTracks.count))")
-                                .font(.caption.bold())
-                                .tracking(1.4)
-                                .foregroundStyle(.cyan)
-                            Spacer()
-                            Text("GAIN PISTE (dB)")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.secondary)
-                        }
-                        if store.inputTracks.isEmpty {
-                            Text("Aucune piste trouvée dans le dossier REC / INPUTS.")
+                    if store.inputSections.isEmpty {
+                        VStack(spacing: 12) {
+                            Text("Aucune piste affichée.")
+                                .font(.subheadline.weight(.medium))
+                            Text("Touche ⚙︎ en haut à droite pour choisir les groupes affichés ou vérifier les exclusions.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            ForEach(store.inputTracks) { track in
-                                inputTrackRow(track)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                showInputsDisplay = true
+                            } label: {
+                                Label("Configurer l'affichage", systemImage: "gearshape")
                             }
+                            .buttonStyle(.bordered)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+                    } else {
+                        ForEach(store.inputSections) { section in
+                            VStack(alignment: .leading, spacing: 14) {
+                                HStack {
+                                    Text("\(section.title.uppercased()) (\(section.tracks.count))")
+                                        .font(.caption.bold())
+                                        .tracking(1.4)
+                                        .foregroundStyle(.cyan)
+                                    Spacer()
+                                    Text("GAIN PISTE (dB)")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.secondary)
+                                }
+                                ForEach(section.tracks) { track in
+                                    inputTrackRow(track, groupName: section.folder?.name)
+                                }
+                            }
+                            .padding()
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
                         }
                     }
-                    .padding()
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
                 }
                 .padding()
             }
             .navigationTitle("Inputs")
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        showInputsDisplay = true
+                    } label: {
+                        Label("Affichage", systemImage: "gearshape")
+                    }
+                }
+            }
         }
     }
 
-    private func inputTrackRow(_ track: Track) -> some View {
+    private var recordingControlCard: some View {
+        let recording = store.isRecording
+        return VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: recording ? "stop.circle.fill" : "record.circle")
+                    .font(.title2.bold())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(recording ? "ARRÊTER L'ENREGISTREMENT" : "ENREGISTRER (REC)")
+                        .font(.subheadline.bold())
+                    Text(recording ? "Maintenir 0,7 s pour arrêter la prise" : "Maintenir 0,7 s · pistes armées dans REAPER")
+                        .font(.caption2)
+                        .opacity(0.85)
+                }
+                Spacer()
+            }
+            .foregroundStyle(recording ? .white : .red)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
+            .background(
+                recording
+                    ? (isPressingRecButton ? Color.red.opacity(0.85) : Color.red)
+                    : (isPressingRecButton ? Color.red.opacity(0.28) : Color.red.opacity(0.14)),
+                in: RoundedRectangle(cornerRadius: 14)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color.red.opacity(recording ? 0.0 : 0.6), lineWidth: 1.2)
+            )
+            .scaleEffect(isPressingRecButton ? 0.98 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+            .onLongPressGesture(minimumDuration: 0.7, maximumDistance: 24) {
+                triggerHaptic()
+                if recording {
+                    store.stopRecording()
+                } else {
+                    store.startRecording()
+                }
+            } onPressingChanged: { pressing in
+                isPressingRecButton = pressing
+            }
+        }
+    }
+
+    private func inputTrackRow(_ track: Track, groupName: String?) -> some View {
         let db = FaderLaw.gainToDB(track.volume)
         return VStack(spacing: 7) {
             HStack(spacing: 8) {
@@ -487,6 +626,107 @@ public struct ContentView: View {
                 in: 0...1
             )
         }
+        .contextMenu {
+            Button(role: .destructive) {
+                store.hideInputTrack(track, groupName: groupName)
+            } label: {
+                Label("Masquer cette piste", systemImage: "eye.slash")
+            }
+        }
+    }
+
+    private var inputsDisplaySheet: some View {
+        let layout = store.inputLayout
+        let hiddenKeys = store.inputDisplayRules.hiddenTracks.sorted()
+        return NavigationStack {
+            Form {
+                if layout.hasSubfolders {
+                    Section {
+                        ForEach(layout.groupCandidates) { folder in
+                            Toggle(
+                                folder.name,
+                                isOn: Binding(
+                                    get: { store.isInputGroupEnabled(folder.name) },
+                                    set: { store.setInputGroupEnabled($0, folderName: folder.name) }
+                                )
+                            )
+                        }
+                    } header: {
+                        Text("GROUPES D'INSTRUMENTS")
+                    } footer: {
+                        Text("Seuls les enfants directs des groupes cochés sont affichés (par ex. le bus Drum sans ses sous-pistes).")
+                    }
+
+                    if !layout.rootLeafCandidates.isEmpty {
+                        Section {
+                            ForEach(layout.rootLeafCandidates) { track in
+                                Toggle(
+                                    track.name,
+                                    isOn: Binding(
+                                        get: { store.isRootInputTrackIncluded(track.name) },
+                                        set: { store.setRootInputTrackIncluded($0, trackName: track.name) }
+                                    )
+                                )
+                            }
+                        } header: {
+                            Text("PISTES HORS GROUPE (RACINE)")
+                        } footer: {
+                            Text("Masquées par défaut (traitements parallèles, réverbes, etc.). Active uniquement celles que tu souhaites voir dans Inputs.")
+                        }
+                    }
+                }
+
+                Section {
+                    TextField("plate, reverb, delay, fx, parallel", text: $store.inputDisplayRules.excludedKeywords)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("MOTS-CLÉS D'EXCLUSION")
+                } footer: {
+                    Text("Les pistes dont le nom contient un de ces mots (séparés par des virgules) sont masquées automatiquement.")
+                }
+
+                if !hiddenKeys.isEmpty {
+                    Section {
+                        ForEach(hiddenKeys, id: \.self) { key in
+                            HStack {
+                                Text(key)
+                                    .font(.subheadline)
+                                Spacer()
+                                Button("Réafficher") {
+                                    store.unhideInputTrack(key: key)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    } header: {
+                        Text("PISTES MASQUÉES MANUELLEMENT (\(hiddenKeys.count))")
+                    } footer: {
+                        Text("Maintiens une piste dans l'onglet Inputs pour la masquer.")
+                    }
+                }
+
+                if store.inputDisplayRules != .default {
+                    Section {
+                        Button(role: .destructive) {
+                            store.resetInputDisplayRules()
+                        } label: {
+                            Label("Réinitialiser l'affichage par défaut", systemImage: "arrow.counterclockwise")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Affichage Inputs")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("OK") {
+                        showInputsDisplay = false
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(.cyan)
     }
 
     // MARK: - Onglet Connexion (BLE + QR + TCP + Logs)
@@ -701,6 +941,12 @@ public struct ContentView: View {
         NSPasteboard.general.setString(text, forType: .string)
         #elseif canImport(UIKit)
         UIPasteboard.general.string = text
+        #endif
+    }
+
+    private func triggerHaptic() {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         #endif
     }
 }

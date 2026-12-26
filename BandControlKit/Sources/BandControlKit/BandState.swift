@@ -107,6 +107,84 @@ public struct TrackGroups: Equatable, Sendable {
     }
 }
 
+/// User display preferences for the Inputs tab (persisted by track/group name).
+public struct InputDisplayRules: Equatable, Sendable, Codable {
+    public static let defaultExcludedKeywords = "plate, reverb, delay, fx, parallel, parallèle"
+
+    public static let `default` = InputDisplayRules()
+
+    /// Sub-folder names under REC/INPUTS unchecked by the user (case-insensitive).
+    public var hiddenGroups: Set<String>
+    /// Direct leaf track names under REC/INPUTS explicitly opted-in by the user.
+    public var includedRootTracks: Set<String>
+    /// Comma-separated keywords excluded from displayed inputs (word-boundary, case-insensitive).
+    public var excludedKeywords: String
+    /// Individual tracks manually hidden by the user, keyed via `trackKey(groupName:trackName:)`.
+    public var hiddenTracks: Set<String>
+
+    public init(
+        hiddenGroups: Set<String> = [],
+        includedRootTracks: Set<String> = [],
+        excludedKeywords: String = Self.defaultExcludedKeywords,
+        hiddenTracks: Set<String> = []
+    ) {
+        self.hiddenGroups = hiddenGroups
+        self.includedRootTracks = includedRootTracks
+        self.excludedKeywords = excludedKeywords
+        self.hiddenTracks = hiddenTracks
+    }
+
+    public static func trackKey(groupName: String?, trackName: String) -> String {
+        if let groupName, !groupName.isEmpty {
+            return "\(groupName)/\(trackName)"
+        }
+        return trackName
+    }
+}
+
+/// One visual section in the Inputs tab (e.g. "VOICES", "INSTRUS").
+public struct InputSection: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var folder: Track?
+    public var tracks: [Track]
+
+    public init(id: String, title: String, folder: Track? = nil, tracks: [Track]) {
+        self.id = id
+        self.title = title
+        self.folder = folder
+        self.tracks = tracks
+    }
+}
+
+/// Resolved layout for the Inputs tab and its display configuration sheet.
+public struct InputLayout: Equatable, Sendable {
+    /// True when the root REC/INPUTS folder contains sub-folders (grouped mode).
+    public var hasSubfolders: Bool
+    /// Sub-folders detected under REC/INPUTS (shown as checkboxes in Affichage).
+    public var groupCandidates: [Track]
+    /// Direct leaf tracks under REC/INPUTS outside sub-folders (hidden by default; opt-in in Affichage).
+    public var rootLeafCandidates: [Track]
+    /// Sections to display in the Inputs tab after applying `InputDisplayRules`.
+    public var sections: [InputSection]
+
+    public init(
+        hasSubfolders: Bool = false,
+        groupCandidates: [Track] = [],
+        rootLeafCandidates: [Track] = [],
+        sections: [InputSection] = []
+    ) {
+        self.hasSubfolders = hasSubfolders
+        self.groupCandidates = groupCandidates
+        self.rootLeafCandidates = rootLeafCandidates
+        self.sections = sections
+    }
+
+    public var displayedTracks: [Track] {
+        sections.flatMap(\.tracks)
+    }
+}
+
 /// Everything a phone knows about the REAPER project, built from server messages.
 /// Mirrors `BandState.kt`, `Selectors.kt`, `Groups.kt`, `Mixes.kt`, and `Snapshot.kt`.
 public struct BandState: Equatable, Sendable {
@@ -144,6 +222,10 @@ public struct BandState: Equatable, Sendable {
 
     public var isPlaying: Bool {
         transport.state == .playing
+    }
+
+    public var isRecording: Bool {
+        transport.recording
     }
 
     /// Extrapolated playhead position (ms) between 1 Hz server updates.
@@ -388,6 +470,130 @@ public struct BandState: Equatable, Sendable {
             backingTracks: backingTracks,
             iemOutputs: monitored.isEmpty ? nonFohOutputs : monitored,
             fohOutputs: fohOutputs
+        )
+    }
+
+    /// Computes grouped sections and filter candidates for the Inputs tab.
+    ///
+    /// - When the root `REC` / `INPUTS` folder contains sub-folders (e.g. `VOICES`, `INSTRUS`),
+    ///   only direct children of enabled sub-folders are shown (so nested sub-tracks like drum mics
+    ///   stay collapsed under `Drum`, and root-level FX tracks like `Plate`/`Reverb` stay hidden
+    ///   unless explicitly opted-in via `display.includedRootTracks`).
+    /// - When the root folder has no sub-folders (classic BandControl flat layout), direct children
+    ///   are shown in a single section after keyword/manual exclusions.
+    public func inputLayout(
+        rules: FolderRules = .default,
+        display: InputDisplayRules = .default
+    ) -> InputLayout {
+        let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+
+        func ancestors(of track: Track) -> [Track] {
+            var chain: [Track] = []
+            var currentParent = track.parent.flatMap { byID[$0] }
+            while let p = currentParent, !chain.contains(where: { $0.id == p.id }) {
+                chain.append(p)
+                currentParent = p.parent.flatMap { byID[$0] }
+            }
+            return chain
+        }
+
+        func matches(_ name: String, pattern: String) -> Bool {
+            guard !pattern.isEmpty else { return false }
+            if let range = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+                return !range.isEmpty
+            }
+            return false
+        }
+
+        let folderIDs = Set(tracks.compactMap(\.parent))
+        let topFolders = tracks.filter { folderIDs.contains($0.id) && $0.parent == nil }
+
+        let backingFolderIDs = Set(
+            tracks.filter { folderIDs.contains($0.id) && matches($0.name, pattern: rules.backingPattern) }.map(\.id)
+        )
+        let backingTrackIDs = Set(
+            tracks.filter { t in
+                !folderIDs.contains(t.id)
+                    && !t.output
+                    && ancestors(of: t).contains(where: { backingFolderIDs.contains($0.id) })
+            }.map(\.id)
+        )
+
+        let inputFolderIDs = Set(
+            topFolders
+                .filter { matches($0.name, pattern: rules.inputsPattern) && !backingFolderIDs.contains($0.id) }
+                .map(\.id)
+        )
+
+        let directChildren = tracks.filter { t in
+            (t.parent.map(inputFolderIDs.contains) ?? false)
+                && !backingFolderIDs.contains(t.id)
+                && !backingTrackIDs.contains(t.id)
+        }
+
+        let subfolders = directChildren.filter { folderIDs.contains($0.id) }
+        let rootLeaves = directChildren.filter { !folderIDs.contains($0.id) }
+
+        let excludedPattern = FolderRules.pattern(fromKeywords: display.excludedKeywords, fallback: "")
+        let hiddenGroupsLower = Set(display.hiddenGroups.map { $0.lowercased() })
+        let includedRootLower = Set(display.includedRootTracks.map { $0.lowercased() })
+        let hiddenTracksLower = Set(display.hiddenTracks.map { $0.lowercased() })
+
+        func isExcludedByKeyword(_ name: String) -> Bool {
+            matches(name, pattern: excludedPattern)
+        }
+
+        func isManuallyHidden(groupName: String?, trackName: String) -> Bool {
+            hiddenTracksLower.contains(InputDisplayRules.trackKey(groupName: groupName, trackName: trackName).lowercased())
+        }
+
+        if !subfolders.isEmpty {
+            var sections: [InputSection] = []
+            for folder in subfolders {
+                if hiddenGroupsLower.contains(folder.name.lowercased()) {
+                    continue
+                }
+                let children = tracks.filter { t in
+                    t.parent == folder.id
+                        && !backingFolderIDs.contains(t.id)
+                        && !backingTrackIDs.contains(t.id)
+                        && !isExcludedByKeyword(t.name)
+                        && !isManuallyHidden(groupName: folder.name, trackName: t.name)
+                }
+                if !children.isEmpty {
+                    sections.append(InputSection(id: "folder-\(folder.id)", title: folder.name, folder: folder, tracks: children))
+                }
+            }
+
+            let optedInRoot = rootLeaves.filter { t in
+                includedRootLower.contains(t.name.lowercased())
+                    && !isManuallyHidden(groupName: nil, trackName: t.name)
+            }
+            if !optedInRoot.isEmpty {
+                sections.append(InputSection(id: "root-opted-in", title: "Autres (racine)", folder: nil, tracks: optedInRoot))
+            }
+
+            return InputLayout(
+                hasSubfolders: true,
+                groupCandidates: subfolders,
+                rootLeafCandidates: rootLeaves,
+                sections: sections
+            )
+        }
+
+        let flatTracks = rootLeaves.filter { t in
+            !isExcludedByKeyword(t.name)
+                && !isManuallyHidden(groupName: nil, trackName: t.name)
+        }
+        let flatSections = flatTracks.isEmpty
+            ? []
+            : [InputSection(id: "flat-inputs", title: "Inputs", folder: nil, tracks: flatTracks)]
+
+        return InputLayout(
+            hasSubfolders: false,
+            groupCandidates: [],
+            rootLeafCandidates: [],
+            sections: flatSections
         )
     }
 
