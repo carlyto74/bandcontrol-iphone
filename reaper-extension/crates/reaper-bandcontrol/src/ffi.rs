@@ -224,7 +224,7 @@ impl Reaper {
         let mut sz: c_int = 0;
         // SAFETY: `name` is NUL terminated and `sz` is a valid out pointer.
         let offs = unsafe { getoffs(name.as_ptr(), &raw mut sz) };
-        if offs <= 0 || usize::try_from(sz).ok() != Some(std::mem::size_of::<c_int>()) {
+        if offs <= 0 || usize::try_from(sz).ok() != Some(size_of::<c_int>()) {
             return None;
         }
         // SAFETY: null project means current project; `offs` came from `projectconfig_var_getoffs`.
@@ -244,7 +244,7 @@ impl Reaper {
         let mut sz: c_int = 0;
         // SAFETY: `name` is NUL terminated and `sz` is a valid out pointer.
         let offs = unsafe { getoffs(name.as_ptr(), &raw mut sz) };
-        if offs <= 0 || usize::try_from(sz).ok() != Some(std::mem::size_of::<c_int>()) {
+        if offs <= 0 || usize::try_from(sz).ok() != Some(size_of::<c_int>()) {
             return false;
         }
         // SAFETY: null project means current project; `offs` came from `projectconfig_var_getoffs`.
@@ -263,7 +263,7 @@ impl Reaper {
         let mut sz: c_int = 0;
         // SAFETY: `name` is NUL terminated and `sz` is a valid out pointer.
         let offs = unsafe { getoffs(name.as_ptr(), &raw mut sz) };
-        if offs <= 0 || usize::try_from(sz).ok() != Some(std::mem::size_of::<f64>()) {
+        if offs <= 0 || usize::try_from(sz).ok() != Some(size_of::<f64>()) {
             return None;
         }
         // SAFETY: null project means current project; `offs` came from `projectconfig_var_getoffs`.
@@ -283,7 +283,7 @@ impl Reaper {
         let mut sz: c_int = 0;
         // SAFETY: `name` is NUL terminated and `sz` is a valid out pointer.
         let offs = unsafe { getoffs(name.as_ptr(), &raw mut sz) };
-        if offs <= 0 || usize::try_from(sz).ok() != Some(std::mem::size_of::<f64>()) {
+        if offs <= 0 || usize::try_from(sz).ok() != Some(size_of::<f64>()) {
             return false;
         }
         // SAFETY: null project means current project; `offs` came from `projectconfig_var_getoffs`.
