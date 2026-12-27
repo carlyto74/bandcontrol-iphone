@@ -55,6 +55,7 @@ public struct FolderRules: Equatable, Sendable, Codable {
     public static let defaultBackingPattern = #"\b(backing|backtracks?|bt)\b"#
     public static let defaultFohPattern = #"\b(FOH|PA)\b"#
     public static let defaultIemPattern = #"\bIEM\b|monitor"#
+    public static let defaultClickPattern = #"\b(clic|click)\b"#
 
     public static let `default` = FolderRules()
 
@@ -62,17 +63,20 @@ public struct FolderRules: Equatable, Sendable, Codable {
     public var backingPattern: String
     public var fohPattern: String
     public var iemPattern: String
+    public var clickPattern: String
 
     public init(
         inputsPattern: String = Self.defaultInputsPattern,
         backingPattern: String = Self.defaultBackingPattern,
         fohPattern: String = Self.defaultFohPattern,
-        iemPattern: String = Self.defaultIemPattern
+        iemPattern: String = Self.defaultIemPattern,
+        clickPattern: String = Self.defaultClickPattern
     ) {
         self.inputsPattern = inputsPattern
         self.backingPattern = backingPattern
         self.fohPattern = fohPattern
         self.iemPattern = iemPattern
+        self.clickPattern = clickPattern
     }
 
     /// Builds a word-boundary regex from comma-separated folder names/keywords, or returns `fallback` when blank.
@@ -471,6 +475,19 @@ public struct BandState: Equatable, Sendable {
         let backingIDs = Set(groups(rules: rules).backingTracks.map(\.id))
         guard !backingIDs.isEmpty else { return receives(of: output) }
         return receives(of: output).filter { !backingIDs.contains($0.source.id) }
+    }
+
+    /// Finds the dedicated Click/Clic track anywhere in the project (excluding folders and output buses).
+    public func clickTrack(rules: FolderRules = .default) -> Track? {
+        guard !rules.clickPattern.isEmpty else { return nil }
+        let folderIDs = Set(tracks.compactMap(\.parent))
+        return tracks.first { t in
+            guard !folderIDs.contains(t.id), !t.output else { return false }
+            if let range = t.name.range(of: rules.clickPattern, options: [.regularExpression, .caseInsensitive]) {
+                return !range.isEmpty
+            }
+            return false
+        }
     }
 
     public func groups(rules: FolderRules = .default) -> TrackGroups {

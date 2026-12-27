@@ -62,6 +62,9 @@ public final class BandControlStore: ObservableObject {
     @Published public var backingFolderKeywords: String {
         didSet { UserDefaults.standard.set(backingFolderKeywords, forKey: Keys.backingFolderKeywords) }
     }
+    @Published public var clickTrackKeywords: String {
+        didSet { UserDefaults.standard.set(clickTrackKeywords, forKey: Keys.clickTrackKeywords) }
+    }
     @Published public var inputDisplayRules: InputDisplayRules {
         didSet { saveInputDisplayRules() }
     }
@@ -76,14 +79,17 @@ public final class BandControlStore: ObservableObject {
         static let preferredMixName = "BandControl.preferredMixName"
         static let inputsFolderKeywords = "BandControl.inputsFolderKeywords"
         static let backingFolderKeywords = "BandControl.backingFolderKeywords"
+        static let clickTrackKeywords = "BandControl.clickTrackKeywords"
         static let inputDisplayRules = "BandControl.inputDisplayRules"
         static let rememberedBackingGains = "BandControl.rememberedBackingGains"
+        static let rememberedClickGains = "BandControl.rememberedClickGains"
     }
 
-    /// Seuil linéaire au-dessus duquel une piste Backing Track est considérée active (> -60 dB).
+    /// Seuil linéaire au-dessus duquel une piste Backing Track ou Click est considérée active (> -60 dB).
     private static let activeBackingMinGain: Float = 0.001
 
     private var rememberedBackingGains: [String: Float] = [:]
+    private var rememberedClickGains: [String: Float] = [:]
     private var bleLink: BleLink?
     private var tcpLink: TcpLink?
     private var tcpSession: ClientSession?
@@ -101,6 +107,7 @@ public final class BandControlStore: ObservableObject {
         self.pairedServerName = UserDefaults.standard.string(forKey: Keys.serverName) ?? "REAPER"
         self.inputsFolderKeywords = UserDefaults.standard.string(forKey: Keys.inputsFolderKeywords) ?? ""
         self.backingFolderKeywords = UserDefaults.standard.string(forKey: Keys.backingFolderKeywords) ?? ""
+        self.clickTrackKeywords = UserDefaults.standard.string(forKey: Keys.clickTrackKeywords) ?? ""
         if let rawRules = UserDefaults.standard.data(forKey: Keys.inputDisplayRules),
            let decoded = try? JSONDecoder().decode(InputDisplayRules.self, from: rawRules) {
             self.inputDisplayRules = decoded
@@ -109,6 +116,9 @@ public final class BandControlStore: ObservableObject {
         }
         if let savedGains = UserDefaults.standard.dictionary(forKey: Keys.rememberedBackingGains) as? [String: Double] {
             self.rememberedBackingGains = savedGains.mapValues { Float($0) }
+        }
+        if let savedClickGains = UserDefaults.standard.dictionary(forKey: Keys.rememberedClickGains) as? [String: Double] {
+            self.rememberedClickGains = savedClickGains.mapValues { Float($0) }
         }
 
         let envSecret = ProcessInfo.processInfo.environment["BANDCONTROL_SECRET"]
@@ -139,6 +149,10 @@ public final class BandControlStore: ObservableObject {
             backingPattern: FolderRules.pattern(
                 fromKeywords: UserDefaults.standard.string(forKey: Keys.backingFolderKeywords) ?? "",
                 fallback: FolderRules.defaultBackingPattern
+            ),
+            clickPattern: FolderRules.pattern(
+                fromKeywords: UserDefaults.standard.string(forKey: Keys.clickTrackKeywords) ?? "",
+                fallback: FolderRules.defaultClickPattern
             )
         )
         if let saved = BandState.fromSnapshotString(UserDefaults.standard.string(forKey: Keys.lastSnapshot)),
@@ -153,6 +167,7 @@ public final class BandControlStore: ObservableObject {
             self.selectedMixTrackID = demo.groups(rules: initialRules).iemOutputs.first?.id ?? demo.outputs().first?.id
         }
         captureActiveBackingGains()
+        captureActiveClickGain()
     }
 
     /// Appelé à l'apparition de la vue principale : sur iOS, reconnecte automatiquement en BLE si un code est enregistré.
@@ -232,6 +247,10 @@ public final class BandControlStore: ObservableObject {
             backingPattern: FolderRules.pattern(
                 fromKeywords: backingFolderKeywords,
                 fallback: FolderRules.defaultBackingPattern
+            ),
+            clickPattern: FolderRules.pattern(
+                fromKeywords: clickTrackKeywords,
+                fallback: FolderRules.defaultClickPattern
             )
         )
     }
@@ -280,6 +299,24 @@ public final class BandControlStore: ObservableObject {
 
     public var countInBeforePlay: Bool {
         state.transport.countInPlay == true
+    }
+
+    /// Piste dédiée Click/Clic détectée dans le projet REAPER.
+    public var clickTrack: Track? {
+        state.clickTrack(rules: folderRules)
+    }
+
+    /// Vrai lorsque le volume de la piste Click est au-dessus du seuil audible (> -60 dB).
+    public var isClickTrackAudible: Bool {
+        (clickTrack?.volume ?? 0) >= Self.activeBackingMinGain
+    }
+
+    /// État unifié « Précompte & Clic (PLAY / REC) ».
+    public var isClickAndCountInEnabled: Bool {
+        if supportsCountIn {
+            return countInBeforeRec || countInBeforePlay
+        }
+        return isClickTrackAudible
     }
 
     public var armedTrackCount: Int {
@@ -380,26 +417,46 @@ public final class BandControlStore: ObservableObject {
         }
     }
 
-    public func setCountInBeforeRec(_ enabled: Bool) {
-        var t = state.transport
-        t.countInRec = enabled
-        t.metronome = enabled || (t.countInPlay == true)
-        state = state.applying(.transport(t), nowMs: Self.nowMs())
-        if connectionMode != .demo {
-            send(.setMetronome(enabled: nil, countInRec: enabled, countInPlay: nil))
+    /// Bascule le mode unifié Précompte (PLAY + REC) et piste Click (volume mémorisé ↔ 0.0 / -inf).
+    public func setClickAndCountInEnabled(_ enabled: Bool) {
+        guard !isRecording else { return }
+        if supportsCountIn {
+            var t = state.transport
+            t.countInRec = enabled
+            t.countInPlay = enabled
+            t.metronome = enabled
+            state = state.applying(.transport(t), nowMs: Self.nowMs())
+            if connectionMode != .demo {
+                if enabled {
+                    send(.setMetronome(enabled: nil, countInRec: true, countInPlay: true))
+                } else {
+                    send(.setMetronome(enabled: false, countInRec: false, countInPlay: false))
+                }
+            }
         }
-        appendLog("Précompte REC \(enabled ? "activé" : "désactivé")")
+        if let click = clickTrack {
+            if enabled {
+                let restored = rememberedClickGains[click.name].flatMap { $0 >= Self.activeBackingMinGain ? $0 : nil } ?? 1.0
+                rememberClickGain(restored, forTrackNamed: click.name)
+                setTrackGain(restored, trackID: click.id)
+            } else {
+                if click.volume >= Self.activeBackingMinGain {
+                    rememberClickGain(click.volume, forTrackNamed: click.name)
+                }
+                setTrackGain(0.0, trackID: click.id)
+            }
+        }
+        appendLog("Précompte & Clic \(enabled ? "activé" : "désactivé")")
     }
 
-    public func setCountInBeforePlay(_ enabled: Bool) {
-        var t = state.transport
-        t.countInPlay = enabled
-        t.metronome = enabled || (t.countInRec == true)
-        state = state.applying(.transport(t), nowMs: Self.nowMs())
-        if connectionMode != .demo {
-            send(.setMetronome(enabled: nil, countInRec: nil, countInPlay: enabled))
+    /// Ajuste le fader de volume de la piste Click (`0.0...1.0` selon `FaderLaw`) et mémorise son niveau ON.
+    public func setClickTrackFaderPosition(_ position: Float) {
+        guard let click = clickTrack else { return }
+        let gain = FaderLaw.positionToGain(position)
+        if gain >= Self.activeBackingMinGain {
+            rememberClickGain(gain, forTrackNamed: click.name)
         }
-        appendLog("Précompte lecture \(enabled ? "activé" : "désactivé")")
+        setTrackGain(gain, trackID: click.id)
     }
 
     public func toggleRepeat() {
@@ -588,6 +645,20 @@ public final class BandControlStore: ObservableObject {
         }
     }
 
+    private func rememberClickGain(_ gain: Float, forTrackNamed name: String) {
+        guard !name.isEmpty, gain >= Self.activeBackingMinGain else { return }
+        rememberedClickGains[name] = gain
+        UserDefaults.standard.set(rememberedClickGains.mapValues { Double($0) }, forKey: Keys.rememberedClickGains)
+    }
+
+    private func captureActiveClickGain() {
+        guard let click = clickTrack, click.volume >= Self.activeBackingMinGain else { return }
+        if rememberedClickGains[click.name] != click.volume {
+            rememberedClickGains[click.name] = click.volume
+            UserDefaults.standard.set(rememberedClickGains.mapValues { Double($0) }, forKey: Keys.rememberedClickGains)
+        }
+    }
+
     // MARK: - Connexion Bluetooth LE & TCP
 
     public func parsePairingInput() throws -> PairingSecret {
@@ -735,6 +806,7 @@ public final class BandControlStore: ObservableObject {
         state = demo
         selectedMixTrackID = demo.groups(rules: folderRules).iemOutputs.first?.id ?? demo.outputs().first?.id
         captureActiveBackingGains()
+        captureActiveClickGain()
         connectionMode = .demo
     }
 
@@ -760,6 +832,7 @@ public final class BandControlStore: ObservableObject {
         let wasLoaded = state.loaded
         state = state.applying(msg, nowMs: Self.nowMs())
         captureActiveBackingGains()
+        captureActiveClickGain()
         if case .state = msg {
             if !wasLoaded {
                 regionView = state.defaultRegionView()
@@ -921,7 +994,7 @@ public final class BandControlStore: ObservableObject {
                         posMs: 0,
                         metronome: true,
                         countInRec: true,
-                        countInPlay: false
+                        countInPlay: true
                     )
                 ),
                 nowMs: 0

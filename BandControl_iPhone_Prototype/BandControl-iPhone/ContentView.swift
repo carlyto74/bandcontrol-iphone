@@ -35,7 +35,7 @@ public struct ContentView: View {
     }
 
     private var showInputsTab: Bool {
-        !store.state.loaded || store.hasRawInputs
+        !store.state.loaded || store.hasRawInputs || store.clickTrack != nil
     }
 
     public var body: some View {
@@ -419,17 +419,6 @@ public struct ContentView: View {
                 VStack(spacing: 18) {
                     transportControls
 
-                    if store.supportsCountIn {
-                        countInToggleCard(
-                            title: "Précompte avant lecture (1-2-3-4)",
-                            subtitle: "Suit tempo & signature · clic coupé ensuite",
-                            isOn: Binding(
-                                get: { store.countInBeforePlay },
-                                set: { store.setCountInBeforePlay($0) }
-                            )
-                        )
-                    }
-
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
                             Text("PISTES BACKING (\(activeCount)/\(store.backingTracks.count) ON)")
@@ -633,36 +622,94 @@ public struct ContentView: View {
                 isPressingRecButton = pressing
             }
 
-            if store.supportsCountIn {
-                countInToggleCard(
-                    title: "Précompte avant REC (1-2-3-4)",
-                    subtitle: "Suit tempo & signature · clic coupé ensuite",
-                    isOn: Binding(
-                        get: { store.countInBeforeRec },
-                        set: { store.setCountInBeforeRec($0) }
-                    )
-                )
+            if store.supportsCountIn || store.clickTrack != nil {
+                clickAndCountInCard
             }
         }
     }
 
-    private func countInToggleCard(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            HStack(spacing: 10) {
-                Image(systemName: "metronome.fill")
-                    .foregroundStyle(isOn.wrappedValue ? .cyan : .secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.subheadline.weight(.medium))
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+    private var clickAndCountInCard: some View {
+        let isOn = store.isClickAndCountInEnabled
+        let click = store.clickTrack
+        let subtitle: String = {
+            if isOn {
+                if store.supportsCountIn, let click {
+                    return "Précompte 1-2-3-4 puis piste « \(click.name) »"
+                }
+                if store.supportsCountIn {
+                    return "Précompte 1-2-3-4 en lecture et enregistrement"
+                }
+                if let click {
+                    return "Piste « \(click.name) » active"
+                }
+                return "Actif"
+            } else {
+                if store.supportsCountIn, let click {
+                    return "Précompte et piste « \(click.name) » coupés"
+                }
+                if store.supportsCountIn {
+                    return "Précompte coupé en lecture et enregistrement"
+                }
+                if let click {
+                    return "Piste « \(click.name) » coupée"
+                }
+                return "Coupé"
+            }
+        }()
+
+        return VStack(spacing: 10) {
+            Toggle(
+                isOn: Binding(
+                    get: { store.isClickAndCountInEnabled },
+                    set: { store.setClickAndCountInEnabled($0) }
+                )
+            ) {
+                HStack(spacing: 10) {
+                    Image(systemName: "metronome.fill")
+                        .foregroundStyle(isOn ? .cyan : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Précompte & Clic (PLAY / REC)")
+                            .font(.subheadline.weight(.medium))
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(store.isRecording)
+
+            if let click {
+                let audible = isOn && store.isClickTrackAudible
+                let db = FaderLaw.gainToDB(click.volume)
+                let dbText = audible ? "\(FaderLaw.format(db)) dB" : "OFF"
+                Divider().opacity(0.25)
+                VStack(spacing: 7) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(color(fromRGB: click.color))
+                            .frame(width: 8, height: 8)
+                            .opacity(audible ? 1.0 : 0.4)
+                        Text(click.name)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(audible ? .primary : .secondary)
+                        Spacer()
+                        Text(dbText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(audible ? .cyan : .secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(FaderLaw.gainToPosition(click.volume)) },
+                            set: { store.setClickTrackFaderPosition(Float($0)) }
+                        ),
+                        in: 0...1
+                    )
+                    .disabled(!isOn || store.isRecording)
                 }
             }
         }
-        .disabled(store.isRecording)
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 
@@ -938,16 +985,24 @@ public struct ContentView: View {
                             TextField("Backing Tracks, BT", text: $store.backingFolderKeywords)
                                 .autocorrectionDisabled()
                         }
-                        if !store.inputsFolderKeywords.isEmpty || !store.backingFolderKeywords.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Piste Click (par défaut : Clic, Click)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Clic, Click", text: $store.clickTrackKeywords)
+                                .autocorrectionDisabled()
+                        }
+                        if !store.inputsFolderKeywords.isEmpty || !store.backingFolderKeywords.isEmpty || !store.clickTrackKeywords.isEmpty {
                             Button("Réinitialiser les noms par défaut") {
                                 store.inputsFolderKeywords = ""
                                 store.backingFolderKeywords = ""
+                                store.clickTrackKeywords = ""
                             }
                             .font(.caption)
                         }
                     }
                 } footer: {
-                    Text("Laisse vide pour reconnaître automatiquement les dossiers « REC » / « INPUTS » et « Backing Tracks » / « BT ».")
+                    Text("Laisse vide pour reconnaître automatiquement les dossiers « REC » / « INPUTS », « Backing Tracks » / « BT » et la piste « Clic » / « Click ».")
                 }
 
                 Section {

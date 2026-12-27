@@ -302,4 +302,48 @@ struct StateTests {
         #expect(state.armState(for: state.track(id: 22)!) == .armed)
         #expect(state.armedTrackCount == 3)
     }
+
+    @Test("v0.4.1 Click track detection, monitor receive preservation, and unified PLAY/REC count-in messages")
+    func testClickTrackAndUnifiedCountIn() throws {
+        // 1. Root Click track in sampleSnapshot is detected and stays visible in IEM monitorReceives
+        let state = BandState().applying(.state(sampleSnapshot()), nowMs: 0)
+        #expect(state.clickTrack()?.id == 4)
+        #expect(state.clickTrack()?.name == "Click")
+
+        let alice = state.groups().iemOutputs[0]
+        let monitorNames = state.monitorReceives(of: alice).map(\.source.name)
+        #expect(monitorNames.contains("Click"))
+
+        // 2. French "Clic" track inside a folder, ignoring a folder named "Click Bus" and output tracks
+        let nestedSnap = BandStateSnapshot(
+            tracks: [
+                Track(id: 1, number: 1, name: "Click Bus", volume: 1.0),
+                Track(id: 2, number: 2, name: "Clic", volume: 0.75, parent: 1),
+                Track(id: 3, number: 3, name: "Click Out", volume: 1.0, output: true),
+            ]
+        )
+        let nestedState = BandState().applying(.state(nestedSnap), nowMs: 0)
+        #expect(nestedState.clickTrack()?.id == 2)
+
+        // 3. Custom click pattern override
+        let customRules = FolderRules(
+            clickPattern: FolderRules.pattern(fromKeywords: "Metronome, Tempo", fallback: FolderRules.defaultClickPattern)
+        )
+        #expect(nestedState.clickTrack(rules: customRules) == nil)
+
+        let metroSnap = BandStateSnapshot(
+            tracks: [
+                Track(id: 9, number: 1, name: "Metronome Guide", volume: 1.0),
+            ]
+        )
+        let metroState = BandState().applying(.state(metroSnap), nowMs: 0)
+        #expect(metroState.clickTrack(rules: customRules)?.id == 9)
+
+        // 4. Unified ON & OFF SetMetronome round-trips (both PLAY and REC count-in)
+        let unifiedOn = ClientMessage.setMetronome(enabled: nil, countInRec: true, countInPlay: true)
+        #expect(try ClientMessage(protobuf: unifiedOn.encoded()) == unifiedOn)
+
+        let unifiedOff = ClientMessage.setMetronome(enabled: false, countInRec: false, countInPlay: false)
+        #expect(try ClientMessage(protobuf: unifiedOff.encoded()) == unifiedOff)
+    }
 }
